@@ -197,6 +197,7 @@ defmodule Strata.UI.Components.ConnectionModalTest do
                :driver,
                :database,
                :auto_connect,
+               :safety_mode,
                :test_button,
                :save_button,
                :cancel_button

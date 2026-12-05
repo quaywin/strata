@@ -1,5 +1,5 @@
 defmodule Strata.SchemaInspectorTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Strata.{ConnectionProfile, ConnectionWorker, SchemaInspector}
 
@@ -132,6 +132,7 @@ defmodule Strata.SchemaInspectorTest do
              "🐬 Staging - bastion.staging.internal 🔑"
 
     ssh_id = "ssh_test_#{System.unique_integer([:positive])}"
+    on_exit(fn -> Strata.SSHProfileStore.delete_profile(ssh_id) end)
 
     :ok =
       Strata.SSHProfileStore.put_profile(%Strata.SSHProfile{

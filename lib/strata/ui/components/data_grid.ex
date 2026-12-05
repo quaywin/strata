@@ -10,6 +10,8 @@ defmodule Strata.UI.Components.DataGrid do
   defstruct columns: [],
             rows: [],
             rows_tuple: nil,
+            ets_tab_id: nil,
+            ets_row_count: 0,
             cached_static_widths: [],
             selected_cell: {0, 0},
             total_rows: 0,
@@ -26,12 +28,16 @@ defmodule Strata.UI.Components.DataGrid do
             pending_edits: %{},
             pending_inserts: [],
             pending_deletes: MapSet.new(),
-            editing_cell: nil
+            diff_cells: MapSet.new(),
+            editing_cell: nil,
+            version: 0
 
   @type t :: %__MODULE__{
           columns: [String.t()],
           rows: [list()],
           rows_tuple: tuple() | nil,
+          ets_tab_id: String.t() | nil,
+          ets_row_count: non_neg_integer(),
           cached_static_widths: [pos_integer()],
           selected_cell: cell(),
           total_rows: non_neg_integer(),
@@ -48,7 +54,9 @@ defmodule Strata.UI.Components.DataGrid do
           pending_edits: map(),
           pending_inserts: [list()],
           pending_deletes: MapSet.t(),
-          editing_cell: cell() | nil
+          diff_cells: MapSet.t(),
+          editing_cell: cell() | nil,
+          version: non_neg_integer()
         }
 
   @doc """
@@ -67,16 +75,23 @@ defmodule Strata.UI.Components.DataGrid do
     sort_by = Keyword.get(opts, :sort_by)
     view_mode = Keyword.get(opts, :view_mode, :data)
     primary_keys = Keyword.get(opts, :primary_keys, [])
+    ets_tab_id = Keyword.get(opts, :ets_tab_id)
+    ets_row_count = Keyword.get(opts, :ets_row_count, length(rows))
+    diff_cells = Keyword.get(opts, :diff_cells, MapSet.new())
 
     static_w = static_widths(columns, rows)
+    rows_tuple = if is_nil(ets_tab_id), do: List.to_tuple(rows), else: nil
+    total_rows = if is_nil(ets_tab_id), do: length(rows), else: ets_row_count
 
     %__MODULE__{
       columns: columns,
       rows: rows,
-      rows_tuple: List.to_tuple(rows),
+      rows_tuple: rows_tuple,
+      ets_tab_id: ets_tab_id,
+      ets_row_count: ets_row_count,
       cached_static_widths: static_w,
       selected_cell: selected_cell,
-      total_rows: length(rows),
+      total_rows: total_rows,
       total_db_rows: total_db_rows,
       mode: mode,
       view_mode: view_mode,
@@ -86,8 +101,53 @@ defmodule Strata.UI.Components.DataGrid do
       loading_more: loading_more,
       batch_size: batch_size,
       sort_by: sort_by,
-      primary_keys: primary_keys
+      primary_keys: primary_keys,
+      diff_cells: diff_cells
     }
+  end
+
+  @doc """
+  Computes a `MapSet` of `{row_idx, col_idx}` cells whose values changed between `old_rows` and `new_rows`
+  (matching by primary keys when `pk_indices` is non-empty, otherwise by row index).
+  """
+  @spec compute_diff_cells([list()], [list()], [non_neg_integer()]) :: MapSet.t()
+  def compute_diff_cells(old_rows, new_rows, pk_indices \\ [])
+      when is_list(old_rows) and is_list(new_rows) do
+    old_map =
+      if pk_indices != [] do
+        Map.new(old_rows, fn row ->
+          key = Enum.map(pk_indices, &Enum.at(row, &1))
+          {key, row}
+        end)
+      else
+        nil
+      end
+
+    new_rows
+    |> Enum.with_index()
+    |> Enum.reduce(MapSet.new(), fn {new_row, r_idx}, acc ->
+      old_row =
+        if old_map do
+          key = Enum.map(pk_indices, &Enum.at(new_row, &1))
+          Map.get(old_map, key)
+        else
+          Enum.at(old_rows, r_idx)
+        end
+
+      if is_list(old_row) do
+        new_row
+        |> Enum.with_index()
+        |> Enum.reduce(acc, fn {new_val, c_idx}, row_acc ->
+          if Enum.at(old_row, c_idx) != new_val do
+            MapSet.put(row_acc, {r_idx, c_idx})
+          else
+            row_acc
+          end
+        end)
+      else
+        acc
+      end
+    end)
   end
 
   @doc """
@@ -104,7 +164,22 @@ defmodule Strata.UI.Components.DataGrid do
   staged `pending_inserts`.
   """
   @spec effective_rows(t()) :: [list()]
-  def effective_rows(%__MODULE__{rows: rows, pending_edits: edits, pending_inserts: inserts}) do
+  def effective_rows(%__MODULE__{
+        ets_tab_id: ets_tab_id,
+        rows: fallback_rows,
+        pending_edits: edits,
+        pending_inserts: inserts
+      }) do
+    rows =
+      if is_binary(ets_tab_id) do
+        case Strata.DataStore.get_tab_grid_rows(ets_tab_id) do
+          {:ok, stored} -> stored
+          :miss -> fallback_rows
+        end
+      else
+        fallback_rows
+      end
+
     base_rows =
       if map_size(edits) == 0 do
         rows
@@ -133,9 +208,14 @@ defmodule Strata.UI.Components.DataGrid do
   end
 
   @doc """
-  Returns base row count (excluding `pending_inserts`) in O(1) when `rows_tuple` is valid.
+  Returns base row count (excluding `pending_inserts`) in O(1) when `rows_tuple` or `ets_tab_id` is set.
   """
   @spec base_row_count(t()) :: non_neg_integer()
+  def base_row_count(%__MODULE__{ets_tab_id: ets_tab_id, ets_row_count: n})
+      when is_binary(ets_tab_id) do
+    n
+  end
+
   def base_row_count(%__MODULE__{rows_tuple: rt} = grid) do
     if rows_tuple_valid?(grid), do: tuple_size(rt), else: length(grid.rows)
   end
@@ -158,10 +238,15 @@ defmodule Strata.UI.Components.DataGrid do
 
     if abs_r < base_len do
       row =
-        if rows_tuple_valid?(grid) do
-          elem(grid.rows_tuple, abs_r)
-        else
-          Enum.at(grid.rows, abs_r)
+        cond do
+          is_binary(grid.ets_tab_id) ->
+            Strata.DataStore.get_tab_grid_row(grid.ets_tab_id, abs_r)
+
+          rows_tuple_valid?(grid) ->
+            elem(grid.rows_tuple, abs_r)
+
+          true ->
+            Enum.at(grid.rows, abs_r)
         end
 
       if row, do: apply_row_edits(row, abs_r, grid.pending_edits), else: nil
@@ -194,11 +279,20 @@ defmodule Strata.UI.Components.DataGrid do
       base_slice =
         if start_idx <= base_end do
           raw_slice =
-            if rows_tuple_valid?(grid) do
-              rt = grid.rows_tuple
-              for i <- start_idx..base_end, do: elem(rt, i)
-            else
-              Enum.slice(grid.rows, start_idx, base_end - start_idx + 1)
+            cond do
+              is_binary(grid.ets_tab_id) ->
+                Strata.DataStore.get_tab_grid_slice(
+                  grid.ets_tab_id,
+                  start_idx,
+                  base_end - start_idx + 1
+                )
+
+              rows_tuple_valid?(grid) ->
+                rt = grid.rows_tuple
+                for i <- start_idx..base_end, do: elem(rt, i)
+
+              true ->
+                Enum.slice(grid.rows, start_idx, base_end - start_idx + 1)
             end
 
           if map_size(grid.pending_edits) == 0 do
@@ -307,7 +401,7 @@ defmodule Strata.UI.Components.DataGrid do
             _ -> {col_name, :asc}
           end
 
-        %{grid | sort_by: next_sort}
+        %{grid | sort_by: next_sort, version: grid.version + 1}
     end
   end
 
@@ -317,15 +411,25 @@ defmodule Strata.UI.Components.DataGrid do
   @spec sort_rows_in_memory(t()) :: t()
   def sort_rows_in_memory(%__MODULE__{sort_by: nil} = grid), do: grid
 
-  def sort_rows_in_memory(%__MODULE__{sort_by: {col_name, dir}, columns: cols, rows: rows} = grid) do
+  def sort_rows_in_memory(%__MODULE__{sort_by: {col_name, dir}, columns: cols} = grid) do
     case Enum.find_index(cols, &(&1 == col_name)) do
       nil ->
         grid
 
       col_idx ->
+        source_rows =
+          if is_binary(grid.ets_tab_id) do
+            case Strata.DataStore.get_tab_grid_rows(grid.ets_tab_id) do
+              {:ok, stored} -> stored
+              :miss -> grid.rows
+            end
+          else
+            grid.rows
+          end
+
         sorted =
           Enum.sort_by(
-            rows,
+            source_rows,
             fn row ->
               val = Enum.at(row, col_idx)
               if is_nil(val), do: {1, ""}, else: {0, sortable_value(val)}
@@ -333,13 +437,27 @@ defmodule Strata.UI.Components.DataGrid do
             if(dir == :asc, do: :asc, else: :desc)
           )
 
-        %{
-          grid
-          | rows: sorted,
-            rows_tuple: List.to_tuple(sorted),
-            scroll_offset: 0,
-            selected_cell: {0, elem(grid.selected_cell, 1)}
-        }
+        if is_binary(grid.ets_tab_id) do
+          count = Strata.DataStore.put_tab_grid(grid.ets_tab_id, cols, sorted)
+
+          %{
+            grid
+            | rows: Enum.take(sorted, 50),
+              ets_row_count: count,
+              scroll_offset: 0,
+              selected_cell: {0, elem(grid.selected_cell, 1)},
+              version: grid.version + 1
+          }
+        else
+          %{
+            grid
+            | rows: sorted,
+              rows_tuple: List.to_tuple(sorted),
+              scroll_offset: 0,
+              selected_cell: {0, elem(grid.selected_cell, 1)},
+              version: grid.version + 1
+          }
+        end
     end
   end
 
@@ -348,11 +466,53 @@ defmodule Strata.UI.Components.DataGrid do
   defp sortable_value(v), do: Strata.Formatter.sanitize_cell(v)
 
   @doc """
+  Returns the underlying base rows (from ETS if offloaded via `ets_tab_id`, otherwise `grid.rows`).
+  """
+  @spec base_rows(t()) :: [list()]
+  def base_rows(%__MODULE__{ets_tab_id: ets_tab_id, rows: fallback_rows})
+      when is_binary(ets_tab_id) do
+    case Strata.DataStore.get_tab_grid_rows(ets_tab_id) do
+      {:ok, stored} -> stored
+      :miss -> fallback_rows
+    end
+  end
+
+  def base_rows(%__MODULE__{rows: rows}), do: rows
+
+  @doc """
+  Promotes an in-memory `DataGrid` into ETS chunked storage when its row count exceeds
+  `threshold` (default 200), keeping only 50 preview rows on the caller's heap.
+  """
+  @spec maybe_promote_to_ets(t(), String.t() | nil, pos_integer()) :: t()
+  def maybe_promote_to_ets(grid, tab_id, threshold \\ 200)
+
+  def maybe_promote_to_ets(%__MODULE__{ets_tab_id: nil} = grid, tab_id, threshold)
+      when is_binary(tab_id) and is_integer(threshold) and threshold >= 0 do
+    if length(grid.rows) > threshold and :ets.info(:strata_data_store) != :undefined do
+      total = Strata.DataStore.put_tab_grid(tab_id, grid.columns, grid.rows)
+
+      %{
+        grid
+        | rows: Enum.take(grid.rows, 50),
+          rows_tuple: nil,
+          ets_tab_id: tab_id,
+          ets_row_count: total,
+          total_rows: total + length(grid.pending_inserts),
+          version: grid.version + 1
+      }
+    else
+      grid
+    end
+  end
+
+  def maybe_promote_to_ets(%__MODULE__{} = grid, _tab_id, _threshold), do: grid
+
+  @doc """
   Stages an edited cell value into `pending_edits` or updates a staged insert row.
   """
   @spec stage_cell_edit(t(), non_neg_integer(), non_neg_integer(), term()) :: t()
   def stage_cell_edit(%__MODULE__{} = grid, r_idx, c_idx, new_value) do
-    base_len = length(grid.rows)
+    base_len = base_row_count(grid)
 
     if r_idx >= base_len do
       ins_idx = r_idx - base_len
@@ -362,9 +522,21 @@ defmodule Strata.UI.Components.DataGrid do
           List.replace_at(row, c_idx, new_value)
         end)
 
-      %{grid | pending_inserts: updated_inserts, editing_cell: nil}
+      %{grid | pending_inserts: updated_inserts, editing_cell: nil, version: grid.version + 1}
     else
-      orig_value = grid.rows |> Enum.at(r_idx, []) |> Enum.at(c_idx)
+      orig_row =
+        cond do
+          is_binary(grid.ets_tab_id) ->
+            Strata.DataStore.get_tab_grid_row(grid.ets_tab_id, r_idx) || []
+
+          rows_tuple_valid?(grid) ->
+            elem(grid.rows_tuple, r_idx)
+
+          true ->
+            Enum.at(grid.rows, r_idx, [])
+        end
+
+      orig_value = Enum.at(orig_row, c_idx)
 
       pending_edits =
         if new_value == orig_value do
@@ -373,7 +545,7 @@ defmodule Strata.UI.Components.DataGrid do
           Map.put(grid.pending_edits, {r_idx, c_idx}, %{orig: orig_value, new: new_value})
         end
 
-      %{grid | pending_edits: pending_edits, editing_cell: nil}
+      %{grid | pending_edits: pending_edits, editing_cell: nil, version: grid.version + 1}
     end
   end
 
@@ -382,15 +554,17 @@ defmodule Strata.UI.Components.DataGrid do
   """
   @spec insert_blank_row(t()) :: t()
   def insert_blank_row(%__MODULE__{columns: cols, pending_inserts: inserts} = grid) do
+    base_len = base_row_count(grid)
     blank_row = List.duplicate(nil, max(1, length(cols)))
-    new_r_idx = length(grid.rows) + length(inserts)
+    new_r_idx = base_len + length(inserts)
 
     %{
       grid
       | pending_inserts: inserts ++ [blank_row],
-        total_rows: length(grid.rows) + length(inserts) + 1,
+        total_rows: new_r_idx + 1,
         mode: :selecting,
-        selected_cell: {new_r_idx, 0}
+        selected_cell: {new_r_idx, 0},
+        version: grid.version + 1
     }
   end
 
@@ -399,7 +573,7 @@ defmodule Strata.UI.Components.DataGrid do
   """
   @spec toggle_delete_row(t(), non_neg_integer()) :: t()
   def toggle_delete_row(%__MODULE__{} = grid, r_idx) do
-    base_len = length(grid.rows)
+    base_len = base_row_count(grid)
 
     if r_idx >= base_len do
       ins_idx = r_idx - base_len
@@ -411,7 +585,8 @@ defmodule Strata.UI.Components.DataGrid do
         grid
         | pending_inserts: updated_inserts,
           total_rows: new_total,
-          selected_cell: {new_r, elem(grid.selected_cell, 1)}
+          selected_cell: {new_r, elem(grid.selected_cell, 1)},
+          version: grid.version + 1
       }
     else
       deletes =
@@ -421,7 +596,7 @@ defmodule Strata.UI.Components.DataGrid do
           MapSet.put(grid.pending_deletes, r_idx)
         end
 
-      %{grid | pending_deletes: deletes}
+      %{grid | pending_deletes: deletes, version: grid.version + 1}
     end
   end
 
@@ -429,17 +604,19 @@ defmodule Strata.UI.Components.DataGrid do
   Discards all staged edits, inserts, and deletes.
   """
   @spec revert_staged_changes(t()) :: t()
-  def revert_staged_changes(%__MODULE__{rows: rows} = grid) do
+  def revert_staged_changes(%__MODULE__{} = grid) do
+    base_len = base_row_count(grid)
+
     %{
       grid
       | pending_edits: %{},
         pending_inserts: [],
         pending_deletes: MapSet.new(),
         editing_cell: nil,
-        total_rows: length(rows),
+        total_rows: base_len,
         selected_cell:
-          {min(max(0, length(rows) - 1), elem(grid.selected_cell, 0)),
-           elem(grid.selected_cell, 1)}
+          {min(max(0, base_len - 1), elem(grid.selected_cell, 0)), elem(grid.selected_cell, 1)},
+        version: grid.version + 1
     }
   end
 
@@ -448,6 +625,28 @@ defmodule Strata.UI.Components.DataGrid do
   Resets `loading_more: false` and updates `has_more`, `total_rows`, and `cached_static_widths`.
   """
   @spec append_rows(t(), [list()], boolean()) :: t()
+  def append_rows(%__MODULE__{ets_tab_id: ets_tab_id} = grid, new_rows, has_more)
+      when is_binary(ets_tab_id) and is_list(new_rows) do
+    new_base_count =
+      case Strata.DataStore.append_tab_grid(ets_tab_id, new_rows) do
+        {:ok, total} ->
+          total
+
+        :miss ->
+          all = grid.rows ++ new_rows
+          Strata.DataStore.put_tab_grid(ets_tab_id, grid.columns, all)
+      end
+
+    %{
+      grid
+      | ets_row_count: new_base_count,
+        total_rows: new_base_count + length(grid.pending_inserts),
+        has_more: has_more,
+        loading_more: false,
+        version: grid.version + 1
+    }
+  end
+
   def append_rows(%__MODULE__{} = grid, new_rows, has_more) when is_list(new_rows) do
     existing_set = MapSet.new(grid.rows)
     unique_new = Enum.reject(new_rows, fn r -> MapSet.member?(existing_set, r) end)
@@ -461,7 +660,8 @@ defmodule Strata.UI.Components.DataGrid do
         cached_static_widths: static_w,
         total_rows: length(updated_rows) + length(grid.pending_inserts),
         has_more: has_more,
-        loading_more: false
+        loading_more: false,
+        version: grid.version + 1
     }
   end
 
@@ -470,11 +670,11 @@ defmodule Strata.UI.Components.DataGrid do
   """
   @spec near_bottom?(t(), pos_integer(), non_neg_integer()) :: boolean()
   def near_bottom?(
-        %__MODULE__{total_rows: total, rows: rows, scroll_offset: offset, selected_cell: {r, _}},
+        %__MODULE__{total_rows: total, scroll_offset: offset, selected_cell: {r, _}} = grid,
         viewport_h,
         threshold \\ 25
       ) do
-    row_count = if total > 0, do: total, else: length(rows)
+    row_count = if total > 0, do: total, else: base_row_count(grid)
 
     if row_count == 0 do
       false
@@ -488,10 +688,8 @@ defmodule Strata.UI.Components.DataGrid do
   Returns the slice of rows currently visible in the viewport from `scroll_offset`.
   """
   @spec visible_rows(t(), pos_integer()) :: [list()]
-  def visible_rows(%__MODULE__{rows: rows, scroll_offset: offset}, viewport_h \\ 20) do
-    rows
-    |> Enum.drop(max(0, offset || 0))
-    |> Enum.take(max(1, viewport_h))
+  def visible_rows(%__MODULE__{scroll_offset: offset} = grid, viewport_h \\ 20) do
+    effective_rows_slice(grid, max(0, offset || 0), max(1, viewport_h))
   end
 
   @doc """
@@ -500,7 +698,7 @@ defmodule Strata.UI.Components.DataGrid do
   @spec move_selection(t(), atom(), pos_integer(), keyword()) :: t()
   def move_selection(%__MODULE__{} = grid, direction, viewport_h \\ 20, opts \\ []) do
     max_width = Keyword.get(opts, :max_width, 999_999)
-    row_count = if grid.total_rows > 0, do: grid.total_rows, else: length(grid.rows)
+    row_count = effective_row_count(grid)
     col_count = length(grid.columns)
 
     max_top = max(0, row_count - max(1, viewport_h))
@@ -669,7 +867,7 @@ defmodule Strata.UI.Components.DataGrid do
   def scroll_viewport(%__MODULE__{} = grid, direction, viewport_h \\ 20, opts \\ []) do
     max_width = Keyword.get(opts, :max_width, 999_999)
     step = Keyword.get(opts, :step, 3)
-    row_count = if grid.total_rows > 0, do: grid.total_rows, else: length(grid.rows)
+    row_count = effective_row_count(grid)
     col_count = length(grid.columns)
 
     max_top = max(0, row_count - max(1, viewport_h))
@@ -1007,7 +1205,7 @@ defmodule Strata.UI.Components.DataGrid do
   defp handle_edit_cell_key(app, grid), do: {app, grid}
 
   defp handle_delete_row_key(app, %__MODULE__{view_mode: :data} = grid) do
-    if effective_rows(grid) != [] do
+    if effective_row_count(grid) > 0 do
       {r, _c} = grid.selected_cell
       {app, toggle_delete_row(grid, r)}
     else
@@ -1048,52 +1246,57 @@ defmodule Strata.UI.Components.DataGrid do
   end
 
   defp copy_selected_cell(app, grid) do
-    eff = effective_rows(grid)
+    {r, c} = grid.selected_cell
 
-    if eff == [] do
-      {Map.put(app, :status_message, "📋 No data to copy"), grid}
-    else
-      {r, c} = grid.selected_cell
-      raw_cell = eff |> Enum.at(r, []) |> Enum.at(c, nil)
-      col_name = Enum.at(grid.columns, c, "Cell")
-      copy_str = format_cell_for_copy(raw_cell)
-      preview_str = Strata.Formatter.sanitize_cell(raw_cell)
-
-      status =
-        case Strata.Clipboard.copy(copy_str) do
-          :ok ->
-            preview =
-              if String.length(preview_str) > 36,
-                do: String.slice(preview_str, 0, 33) <> "...",
-                else: preview_str
-
-            "📋 Copied #{col_name}: #{preview}"
-
-          {:error, _reason} ->
-            "📋 Copy failed (no OS clipboard tool) — press Enter to inspect"
+    case effective_row_at(grid, r) do
+      nil ->
+        if effective_row_count(grid) == 0 do
+          {Map.put(app, :status_message, "📋 No data to copy"), grid}
+        else
+          {app, grid}
         end
 
-      {Map.put(app, :status_message, status), grid}
+      row_vals ->
+        raw_cell = Enum.at(row_vals, c, nil)
+        col_name = Enum.at(grid.columns, c, "Cell")
+        copy_str = format_cell_for_copy(raw_cell)
+        preview_str = Strata.Formatter.sanitize_cell(raw_cell)
+
+        status =
+          case Strata.Clipboard.copy(copy_str) do
+            :ok ->
+              preview =
+                if String.length(preview_str) > 36,
+                  do: String.slice(preview_str, 0, 33) <> "...",
+                  else: preview_str
+
+              "📋 Copied #{col_name}: #{preview}"
+
+            {:error, _reason} ->
+              "📋 Copy failed (no OS clipboard tool) — press Enter to inspect"
+          end
+
+        {Map.put(app, :status_message, status), grid}
     end
   end
 
   defp copy_selected_row(app, grid) do
-    eff = effective_rows(grid)
+    {r, _c} = grid.selected_cell
 
-    if eff == [] do
-      {Map.put(app, :status_message, "📋 No row to copy"), grid}
-    else
-      {r, _c} = grid.selected_cell
-      row_vals = eff |> Enum.at(r, [])
-      row_str = Enum.map_join(row_vals, "\t", &format_cell_for_copy/1)
+    case effective_row_at(grid, r) do
+      nil ->
+        {Map.put(app, :status_message, "📋 No row to copy"), grid}
 
-      status =
-        case Strata.Clipboard.copy(row_str) do
-          :ok -> "📋 Copied row #{r + 1} (#{length(row_vals)} cols) to clipboard"
-          {:error, _reason} -> "📋 Copy row failed (no OS clipboard tool)"
-        end
+      row_vals ->
+        row_str = Enum.map_join(row_vals, "\t", &format_cell_for_copy/1)
 
-      {Map.put(app, :status_message, status), grid}
+        status =
+          case Strata.Clipboard.copy(row_str) do
+            :ok -> "📋 Copied row #{r + 1} (#{length(row_vals)} cols) to clipboard"
+            {:error, _reason} -> "📋 Copy row failed (no OS clipboard tool)"
+          end
+
+        {Map.put(app, :status_message, status), grid}
     end
   end
 

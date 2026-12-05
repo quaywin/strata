@@ -1,5 +1,5 @@
 defmodule Strata.AIClientTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Strata.AI.Client
   alias Strata.AI.CLIRunner

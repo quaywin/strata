@@ -39,7 +39,8 @@ defmodule Strata.Adapter.Postgres do
     end)
   end
 
-  defp pg_opts(%ConnectionProfile{} = profile, host, port) do
+  @doc false
+  def pg_opts(%ConnectionProfile{} = profile, host, port) do
     [
       hostname: host || "localhost",
       port: port || default_port(),

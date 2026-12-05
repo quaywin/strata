@@ -98,87 +98,90 @@ defmodule Strata.UI.Components.SQLLinter do
   end
 
   defp scan_balance(sql, init) do
-    len = String.length(sql)
-    do_scan_balance(sql, 0, len, init, false, false)
+    do_scan_balance(sql, init, false, false)
   end
 
-  defp do_scan_balance(_sql, idx, len, state, _in_comment?, _in_block?) when idx >= len, do: state
+  defp do_scan_balance("", state, _in_comment?, _in_block?), do: state
 
-  defp do_scan_balance(sql, idx, len, {stack, quote_pos, l, c}, true, false) do
-    ch = String.at(sql, idx)
+  defp do_scan_balance(sql, {stack, quote_pos, l, c}, true, false) do
+    case sql do
+      <<?\n, rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l + 1, 0}, false, false)
 
-    if ch == "\n" do
-      do_scan_balance(sql, idx + 1, len, {stack, quote_pos, l + 1, 0}, false, false)
-    else
-      do_scan_balance(sql, idx + 1, len, {stack, quote_pos, l, c + 1}, true, false)
+      <<_ch::utf8, rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l, c + 1}, true, false)
+
+      <<_byte, rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l, c + 1}, true, false)
     end
   end
 
-  defp do_scan_balance(sql, idx, len, {stack, quote_pos, l, c}, false, true) do
-    ch = String.at(sql, idx)
-    nxt = String.at(sql, idx + 1)
+  defp do_scan_balance(sql, {stack, quote_pos, l, c}, false, true) do
+    case sql do
+      <<"*/", rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l, c + 2}, false, false)
 
-    cond do
-      ch == "*" and nxt == "/" ->
-        do_scan_balance(sql, idx + 2, len, {stack, quote_pos, l, c + 2}, false, false)
+      <<?\n, rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l + 1, 0}, false, true)
 
-      ch == "\n" ->
-        do_scan_balance(sql, idx + 1, len, {stack, quote_pos, l + 1, 0}, false, true)
+      <<_ch::utf8, rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l, c + 1}, false, true)
 
-      true ->
-        do_scan_balance(sql, idx + 1, len, {stack, quote_pos, l, c + 1}, false, true)
+      <<_byte, rest::binary>> ->
+        do_scan_balance(rest, {stack, quote_pos, l, c + 1}, false, true)
     end
   end
 
-  defp do_scan_balance(sql, idx, len, {stack, {ql, qc}, l, c}, false, false) do
-    ch = String.at(sql, idx)
+  defp do_scan_balance(sql, {stack, {ql, qc}, l, c}, false, false) do
+    case sql do
+      <<"''", rest::binary>> ->
+        do_scan_balance(rest, {stack, {ql, qc}, l, c + 2}, false, false)
 
-    cond do
-      ch == "'" and String.at(sql, idx + 1) == "'" ->
-        do_scan_balance(sql, idx + 2, len, {stack, {ql, qc}, l, c + 2}, false, false)
+      <<?', rest::binary>> ->
+        do_scan_balance(rest, {stack, nil, l, c + 1}, false, false)
 
-      ch == "'" ->
-        do_scan_balance(sql, idx + 1, len, {stack, nil, l, c + 1}, false, false)
+      <<?\n, rest::binary>> ->
+        do_scan_balance(rest, {stack, {ql, qc}, l + 1, 0}, false, false)
 
-      ch == "\n" ->
-        do_scan_balance(sql, idx + 1, len, {stack, {ql, qc}, l + 1, 0}, false, false)
+      <<_ch::utf8, rest::binary>> ->
+        do_scan_balance(rest, {stack, {ql, qc}, l, c + 1}, false, false)
 
-      true ->
-        do_scan_balance(sql, idx + 1, len, {stack, {ql, qc}, l, c + 1}, false, false)
+      <<_byte, rest::binary>> ->
+        do_scan_balance(rest, {stack, {ql, qc}, l, c + 1}, false, false)
     end
   end
 
-  defp do_scan_balance(sql, idx, len, {stack, nil, l, c}, false, false) do
-    ch = String.at(sql, idx)
-    nxt = String.at(sql, idx + 1)
+  defp do_scan_balance(sql, {stack, nil, l, c}, false, false) do
+    case sql do
+      <<"--", rest::binary>> ->
+        do_scan_balance(rest, {stack, nil, l, c + 2}, true, false)
 
-    cond do
-      ch == "-" and nxt == "-" ->
-        do_scan_balance(sql, idx + 2, len, {stack, nil, l, c + 2}, true, false)
+      <<"/*", rest::binary>> ->
+        do_scan_balance(rest, {stack, nil, l, c + 2}, false, true)
 
-      ch == "/" and nxt == "*" ->
-        do_scan_balance(sql, idx + 2, len, {stack, nil, l, c + 2}, false, true)
+      <<?', rest::binary>> ->
+        do_scan_balance(rest, {stack, {l, c}, l, c + 1}, false, false)
 
-      ch == "'" ->
-        do_scan_balance(sql, idx + 1, len, {stack, {l, c}, l, c + 1}, false, false)
+      <<?(, rest::binary>> ->
+        do_scan_balance(rest, {[{l, c} | stack], nil, l, c + 1}, false, false)
 
-      ch == "(" ->
-        do_scan_balance(sql, idx + 1, len, {[{l, c} | stack], nil, l, c + 1}, false, false)
-
-      ch == ")" ->
+      <<?), rest::binary>> ->
         new_stack =
           case stack do
-            [{_ol, _oc} | rest] -> rest
+            [{_ol, _oc} | rest_stack] -> rest_stack
             other -> [{:unmatched_close, l, c} | other]
           end
 
-        do_scan_balance(sql, idx + 1, len, {new_stack, nil, l, c + 1}, false, false)
+        do_scan_balance(rest, {new_stack, nil, l, c + 1}, false, false)
 
-      ch == "\n" ->
-        do_scan_balance(sql, idx + 1, len, {stack, nil, l + 1, 0}, false, false)
+      <<?\n, rest::binary>> ->
+        do_scan_balance(rest, {stack, nil, l + 1, 0}, false, false)
 
-      true ->
-        do_scan_balance(sql, idx + 1, len, {stack, nil, l, c + 1}, false, false)
+      <<_ch::utf8, rest::binary>> ->
+        do_scan_balance(rest, {stack, nil, l, c + 1}, false, false)
+
+      <<_byte, rest::binary>> ->
+        do_scan_balance(rest, {stack, nil, l, c + 1}, false, false)
     end
   end
 
@@ -190,39 +193,49 @@ defmodule Strata.UI.Components.SQLLinter do
   end
 
   defp split_statements_with_lines(sql) do
-    {rev_stmts, cur_chars, start_line, _cur_line, _in_q, _in_c} =
-      sql
-      |> String.graphemes()
-      |> Enum.with_index()
-      |> Enum.reduce({[], [], 0, 0, false, false}, fn {ch, idx},
-                                                      {acc, buf, s_line, line, in_q?, in_c?} ->
-        cond do
-          in_c? and ch == "\n" ->
-            {acc, [ch | buf], s_line, line + 1, in_q?, false}
+    do_split_statements(sql, [], [], 0, 0, false, false)
+  end
 
-          in_c? ->
-            {acc, [ch | buf], s_line, line, in_q?, true}
+  defp do_split_statements("", acc, buf, s_line, _line, _in_q?, _in_c?) do
+    last_stmt = buf |> Enum.reverse() |> IO.iodata_to_binary()
+    Enum.reverse([{last_stmt, s_line} | acc])
+  end
 
-          not in_q? and ch == "-" and String.at(sql, idx + 1) == "-" ->
-            {acc, [ch | buf], s_line, line, false, true}
+  defp do_split_statements(<<?\n, rest::binary>>, acc, buf, s_line, line, in_q?, true) do
+    do_split_statements(rest, acc, [?\n | buf], s_line, line + 1, in_q?, false)
+  end
 
-          ch == "'" ->
-            {acc, [ch | buf], s_line, line, not in_q?, false}
+  defp do_split_statements(<<ch::utf8, rest::binary>>, acc, buf, s_line, line, in_q?, true) do
+    do_split_statements(rest, acc, [<<ch::utf8>> | buf], s_line, line, in_q?, true)
+  end
 
-          not in_q? and ch == ";" ->
-            stmt = buf |> Enum.reverse() |> Enum.join()
-            {[{stmt, s_line} | acc], [], line, line, false, false}
+  defp do_split_statements(<<byte, rest::binary>>, acc, buf, s_line, line, in_q?, true) do
+    do_split_statements(rest, acc, [byte | buf], s_line, line, in_q?, true)
+  end
 
-          ch == "\n" ->
-            {acc, [ch | buf], s_line, line + 1, in_q?, false}
+  defp do_split_statements(<<"--", rest::binary>>, acc, buf, s_line, line, false, false) do
+    do_split_statements(rest, acc, ["--" | buf], s_line, line, false, true)
+  end
 
-          true ->
-            {acc, [ch | buf], s_line, line, in_q?, false}
-        end
-      end)
+  defp do_split_statements(<<?', rest::binary>>, acc, buf, s_line, line, in_q?, false) do
+    do_split_statements(rest, acc, [?' | buf], s_line, line, not in_q?, false)
+  end
 
-    last_stmt = cur_chars |> Enum.reverse() |> Enum.join()
-    Enum.reverse([{last_stmt, start_line} | rev_stmts])
+  defp do_split_statements(<<?;, rest::binary>>, acc, buf, s_line, line, false, false) do
+    stmt = buf |> Enum.reverse() |> IO.iodata_to_binary()
+    do_split_statements(rest, [{stmt, s_line} | acc], [], line, line, false, false)
+  end
+
+  defp do_split_statements(<<?\n, rest::binary>>, acc, buf, s_line, line, in_q?, false) do
+    do_split_statements(rest, acc, [?\n | buf], s_line, line + 1, in_q?, false)
+  end
+
+  defp do_split_statements(<<ch::utf8, rest::binary>>, acc, buf, s_line, line, in_q?, false) do
+    do_split_statements(rest, acc, [<<ch::utf8>> | buf], s_line, line, in_q?, false)
+  end
+
+  defp do_split_statements(<<byte, rest::binary>>, acc, buf, s_line, line, in_q?, false) do
+    do_split_statements(rest, acc, [byte | buf], s_line, line, in_q?, false)
   end
 
   defp check_single_statement(stmt, base_line, table_columns, known_tables) do

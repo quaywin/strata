@@ -20,7 +20,12 @@ defmodule Strata.CLI do
   Parses CLI arguments into an action tuple.
   """
   @spec parse_args([String.t()]) ::
-          :continue | :version | :help | {:update, keyword()} | {:error, [String.t()]}
+          :continue
+          | :version
+          | :help
+          | {:mcp, keyword()}
+          | {:update, keyword()}
+          | {:error, [String.t()]}
   def parse_args(args) do
     cond do
       args == [] ->
@@ -31,6 +36,9 @@ defmodule Strata.CLI do
 
       args in [["--help"], ["-h"]] ->
         :help
+
+      args == ["mcp"] ->
+        {:mcp, []}
 
       args in [["update"], ["--update"]] ->
         {:update, [check_only: false]}
@@ -72,6 +80,9 @@ defmodule Strata.CLI do
         print_help()
         System.halt(0)
 
+      {:mcp, _opts} ->
+        :continue
+
       {:update, opts} ->
         case run_update(opts) do
           :ok -> System.halt(0)
@@ -98,6 +109,9 @@ defmodule Strata.CLI do
         print_help()
         :ok
 
+      {:mcp, opts} ->
+        run_mcp(opts)
+
       {:update, opts} ->
         run_update(opts)
 
@@ -109,6 +123,14 @@ defmodule Strata.CLI do
         print_help()
         {:error, {:invalid_args, bad_args}}
     end
+  end
+
+  @doc """
+  Starts the stdio MCP JSON-RPC 2.0 server (`strata mcp`).
+  """
+  @spec run_mcp(keyword()) :: :ok
+  def run_mcp(opts \\ []) do
+    Strata.MCP.Server.run(opts)
   end
 
   @doc """
@@ -188,7 +210,12 @@ defmodule Strata.CLI do
 
     Usage:
       strata [options]
+      strata mcp
       strata update [options]
+
+    Commands:
+      mcp                   Start the stdio Model Context Protocol (MCP) server
+      update                Check for and install the latest release from GitHub
 
     Options:
       -h, --help            Show this help message

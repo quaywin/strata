@@ -268,6 +268,272 @@ defmodule Strata.DataStore do
     {:schema_cache, conn_id, schema || "default", table_name}
   end
 
+  @grid_chunk_size 64
+
+  @doc """
+  Stores a tab's grid rows in ETS as fixed-size chunks (64 rows per tuple) so background
+  query tasks never copy large row lists over process mailboxes or into TUI state.
+  """
+  @spec put_tab_grid(String.t(), [String.t()], [list()]) :: non_neg_integer()
+  def put_tab_grid(tab_id, columns, rows) when is_binary(tab_id) and is_list(rows) do
+    delete_tab_grid(tab_id)
+
+    if :ets.info(@table_name) != :undefined do
+      total = length(rows)
+
+      chunk_entries =
+        rows
+        |> Enum.chunk_every(@grid_chunk_size)
+        |> Enum.with_index()
+        |> Enum.map(fn {chunk, idx} ->
+          {{:tab_grid_chunk, tab_id, idx}, List.to_tuple(chunk)}
+        end)
+
+      :ets.insert(@table_name, [{{:tab_grid_meta, tab_id}, columns, total} | chunk_entries])
+      total
+    else
+      length(rows)
+    end
+  end
+
+  @doc """
+  Appends rows to an existing ETS-backed tab grid without loading prior chunks into caller memory.
+  """
+  @spec append_tab_grid(String.t(), [list()]) :: {:ok, non_neg_integer()} | :miss
+  def append_tab_grid(tab_id, new_rows) when is_binary(tab_id) and is_list(new_rows) do
+    with true <- :ets.info(@table_name) != :undefined,
+         [{{:tab_grid_meta, ^tab_id}, columns, old_total}] <-
+           :ets.lookup(@table_name, {:tab_grid_meta, tab_id}) do
+      if new_rows == [] do
+        {:ok, old_total}
+      else
+        rem_in_last = rem(old_total, @grid_chunk_size)
+        last_chunk_idx = div(old_total, @grid_chunk_size)
+
+        {entries, remaining, next_chunk_idx} =
+          if rem_in_last > 0 do
+            fill_count = @grid_chunk_size - rem_in_last
+            {head_fill, tail_rows} = Enum.split(new_rows, fill_count)
+
+            existing_list =
+              case :ets.lookup(@table_name, {:tab_grid_chunk, tab_id, last_chunk_idx}) do
+                [{_, tuple}] -> Tuple.to_list(tuple)
+                [] -> []
+              end
+
+            merged_entry =
+              {{:tab_grid_chunk, tab_id, last_chunk_idx},
+               List.to_tuple(existing_list ++ head_fill)}
+
+            {[merged_entry], tail_rows, last_chunk_idx + 1}
+          else
+            {[], new_rows, last_chunk_idx}
+          end
+
+        tail_entries =
+          remaining
+          |> Enum.chunk_every(@grid_chunk_size)
+          |> Enum.with_index(next_chunk_idx)
+          |> Enum.map(fn {chunk, idx} ->
+            {{:tab_grid_chunk, tab_id, idx}, List.to_tuple(chunk)}
+          end)
+
+        new_total = old_total + length(new_rows)
+
+        :ets.insert(@table_name, [
+          {{:tab_grid_meta, tab_id}, columns, new_total} | entries ++ tail_entries
+        ])
+
+        {:ok, new_total}
+      end
+    else
+      _ -> :miss
+    end
+  end
+
+  @doc """
+  Fetches a single row by 0-based index from an ETS-backed tab grid in O(1).
+  """
+  @spec get_tab_grid_row(String.t(), non_neg_integer()) :: list() | nil
+  def get_tab_grid_row(tab_id, idx)
+      when is_binary(tab_id) and is_integer(idx) and idx >= 0 do
+    if :ets.info(@table_name) != :undefined do
+      chunk_idx = div(idx, @grid_chunk_size)
+      offset = rem(idx, @grid_chunk_size)
+
+      case :ets.lookup(@table_name, {:tab_grid_chunk, tab_id, chunk_idx}) do
+        [{_, chunk_tuple}] when offset < tuple_size(chunk_tuple) ->
+          elem(chunk_tuple, offset)
+
+        _ ->
+          nil
+      end
+    else
+      nil
+    end
+  end
+
+  def get_tab_grid_row(_tab_id, _idx), do: nil
+
+  @doc """
+  Fetches a slice of `count` rows starting at 0-based `start_idx` from an ETS-backed tab grid.
+  """
+  @spec get_tab_grid_slice(String.t(), non_neg_integer(), integer()) :: [list()]
+  def get_tab_grid_slice(_tab_id, _start_idx, count) when count <= 0, do: []
+
+  def get_tab_grid_slice(tab_id, start_idx, count)
+      when is_binary(tab_id) and is_integer(start_idx) and start_idx >= 0 do
+    if :ets.info(@table_name) != :undefined do
+      end_idx = start_idx + count - 1
+      first_chunk = div(start_idx, @grid_chunk_size)
+      last_chunk = div(end_idx, @grid_chunk_size)
+
+      first_chunk..last_chunk
+      |> Enum.flat_map(fn chunk_idx ->
+        case :ets.lookup(@table_name, {:tab_grid_chunk, tab_id, chunk_idx}) do
+          [{_, chunk_tuple}] ->
+            chunk_base = chunk_idx * @grid_chunk_size
+            t_size = tuple_size(chunk_tuple)
+            from_i = max(0, start_idx - chunk_base)
+            to_i = min(t_size - 1, end_idx - chunk_base)
+
+            if from_i <= to_i do
+              for i <- from_i..to_i, do: elem(chunk_tuple, i)
+            else
+              []
+            end
+
+          _ ->
+            []
+        end
+      end)
+    else
+      []
+    end
+  end
+
+  def get_tab_grid_slice(_tab_id, _start_idx, _count), do: []
+
+  @doc """
+  Fetches all rows for an ETS-backed tab grid (used on explicit export/full-scan actions).
+  """
+  @spec get_tab_grid_rows(String.t()) :: {:ok, [list()]} | :miss
+  def get_tab_grid_rows(tab_id) when is_binary(tab_id) do
+    with true <- :ets.info(@table_name) != :undefined,
+         [{{:tab_grid_meta, ^tab_id}, _columns, total}] <-
+           :ets.lookup(@table_name, {:tab_grid_meta, tab_id}) do
+      {:ok, get_tab_grid_slice(tab_id, 0, total)}
+    else
+      _ -> :miss
+    end
+  end
+
+  @doc """
+  Deletes all ETS chunks and metadata belonging to `tab_id`.
+  """
+  @spec delete_tab_grid(String.t()) :: :ok
+  def delete_tab_grid(tab_id) when is_binary(tab_id) do
+    if :ets.info(@table_name) != :undefined do
+      :ets.delete(@table_name, {:tab_grid_meta, tab_id})
+      :ets.match_delete(@table_name, {{:tab_grid_chunk, tab_id, :_}, :_})
+    end
+
+    :ok
+  end
+
+  def delete_tab_grid(_), do: :ok
+
+  @doc """
+  Stores backend session/connection PID for a `:query` ConnectionWorker so an isolated
+  `:control` channel can issue `pg_cancel_backend` / `KILL QUERY` while `:query` is busy.
+  """
+  @spec put_backend_pid(String.t(), integer() | nil) :: :ok
+  def put_backend_pid(profile_id, backend_pid) when is_binary(profile_id) do
+    if :ets.info(@table_name) != :undefined do
+      if is_integer(backend_pid) do
+        :ets.insert(@table_name, {{:backend_pid, profile_id}, backend_pid})
+      else
+        :ets.delete(@table_name, {:backend_pid, profile_id})
+      end
+    end
+
+    :ok
+  end
+
+  @doc """
+  Reads the backend session/connection PID registered by the `:query` worker for `profile_id`.
+  """
+  @spec get_backend_pid(String.t()) :: integer() | nil
+  def get_backend_pid(profile_id) when is_binary(profile_id) do
+    if :ets.info(@table_name) != :undefined do
+      case :ets.lookup(@table_name, {:backend_pid, profile_id}) do
+        [{_, pid}] when is_integer(pid) -> pid
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  @doc """
+  Removes the registered backend PID for `profile_id`.
+  """
+  @spec delete_backend_pid(String.t()) :: :ok
+  def delete_backend_pid(profile_id) when is_binary(profile_id) do
+    if :ets.info(@table_name) != :undefined do
+      :ets.delete(@table_name, {:backend_pid, profile_id})
+    end
+
+    :ok
+  end
+
+  @doc """
+  Caches an active SSH tunnel endpoint `{host, port, tunnel_pid}` for `profile_id`
+  so an isolated `:control` channel can connect immediately without opening a second SSH tunnel
+  or making a blocking GenServer call into a busy `:query` worker.
+  """
+  @spec put_tunnel_endpoint(String.t(), String.t(), pos_integer(), pid() | nil) :: :ok
+  def put_tunnel_endpoint(profile_id, host, port, tunnel_pid)
+      when is_binary(profile_id) and is_pid(tunnel_pid) do
+    if :ets.info(@table_name) != :undefined do
+      :ets.insert(@table_name, {{:tunnel_endpoint, profile_id}, {host, port, tunnel_pid}})
+    end
+
+    :ok
+  end
+
+  def put_tunnel_endpoint(_profile_id, _host, _port, _tunnel_pid), do: :ok
+
+  @doc """
+  Returns `{:ok, host, port}` if an active SSH tunnel is alive for `profile_id`, else `:miss`.
+  """
+  @spec get_tunnel_endpoint(String.t()) :: {:ok, String.t(), pos_integer()} | :miss
+  def get_tunnel_endpoint(profile_id) when is_binary(profile_id) do
+    if :ets.info(@table_name) != :undefined do
+      case :ets.lookup(@table_name, {:tunnel_endpoint, profile_id}) do
+        [{_, {host, port, pid}}] when is_pid(pid) ->
+          if Process.alive?(pid), do: {:ok, host, port}, else: :miss
+
+        _ ->
+          :miss
+      end
+    else
+      :miss
+    end
+  end
+
+  @doc """
+  Removes cached SSH tunnel endpoint metadata for `profile_id`.
+  """
+  @spec delete_tunnel_endpoint(String.t()) :: :ok
+  def delete_tunnel_endpoint(profile_id) when is_binary(profile_id) do
+    if :ets.info(@table_name) != :undefined do
+      :ets.delete(@table_name, {:tunnel_endpoint, profile_id})
+    end
+
+    :ok
+  end
+
   @doc """
   Clears all result sets from DataStore.
   """

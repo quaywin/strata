@@ -72,6 +72,7 @@ defmodule Strata.UI.Components.ActionsModal do
       %{id: :sidebar_filter, label: "Filter Sidebar Tree", shortcut: "/"},
       %{id: :sidebar_expand_all, label: "Expand All Nodes", shortcut: "o"},
       %{id: :sidebar_collapse_all, label: "Collapse All Nodes", shortcut: "c"},
+      %{id: :query_history, label: "Query History & Saved Queries", shortcut: "Ctrl+H"},
       %{id: :ai_settings, label: "AI Assistant Settings", shortcut: "Actions"}
     ]
   end
@@ -79,6 +80,12 @@ defmodule Strata.UI.Components.ActionsModal do
   defp editor_items do
     [
       %{id: :run_query, label: "Run SQL Query", shortcut: "Ctrl+Enter"},
+      %{id: :explain_query, label: "Explain SQL Query (EXPLAIN ANALYZE)", shortcut: "Ctrl+Y"},
+      %{id: :fanout_query, label: "Fan-out SQL Across All Connections", shortcut: "Actions"},
+      %{id: :toggle_watch, label: "Toggle Watch Mode (Live Diff Refresh)", shortcut: "W"},
+      %{id: :query_history, label: "Query History & Saved Queries", shortcut: "Ctrl+H"},
+      %{id: :save_current_query, label: "Save Current SQL Bookmark", shortcut: "Ctrl+B"},
+      %{id: :redo_edit, label: "Redo SQL Edit", shortcut: "Alt+Z"},
       %{id: :ai_sql_assistant, label: "AI SQL Assistant", shortcut: "Ctrl+O / F6"},
       %{id: :trigger_autocomplete, label: "Trigger SQL Autocomplete", shortcut: "Ctrl+Space"},
       %{id: :clear_editor, label: "Clear SQL Editor", shortcut: "Ctrl+K"},
@@ -173,6 +180,7 @@ defmodule Strata.UI.Components.ActionsModal do
       inspector_items ++
       [
         %{id: :export_data, label: "Export Data (CSV / JSON / SQL)", shortcut: "E / Ctrl+E"},
+        %{id: :toggle_watch, label: "Toggle Watch Mode (Live Diff Refresh)", shortcut: "W"},
         %{id: :copy_cell, label: "Copy Selected Cell", shortcut: "c"},
         %{id: :copy_row, label: "Copy Entire Row (TSV)", shortcut: "Y"},
         %{id: :refresh, label: "Refresh Table / Query", shortcut: "r"}
@@ -189,6 +197,7 @@ defmodule Strata.UI.Components.ActionsModal do
 
     [
       view_item,
+      %{id: :query_history, label: "Query History & Saved Queries", shortcut: "Ctrl+H"},
       %{id: :new_sql_tab, label: "New SQL Query Tab", shortcut: "Ctrl+T"},
       %{id: :close_tab, label: "Close Current Tab", shortcut: "Ctrl+W"},
       %{id: :next_tab, label: "Switch Next Tab", shortcut: "Ctrl+→"}

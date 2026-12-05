@@ -11,6 +11,7 @@ defmodule Strata.UI.Components.ConfirmModal do
             dirty_count: 0,
             inline_editing?: false,
             can_commit?: true,
+            payload: nil,
             focused_field: :cancel_button,
             status: :idle,
             status_message: nil
@@ -19,6 +20,8 @@ defmodule Strata.UI.Components.ConfirmModal do
           :close_dirty_tab
           | :quit_with_dirty_tabs
           | :refresh_dirty_table
+          | :confirm_safe_write_sql
+          | :confirm_safe_commit
 
   @type t :: %__MODULE__{
           kind: kind(),
@@ -28,6 +31,7 @@ defmodule Strata.UI.Components.ConfirmModal do
           dirty_count: non_neg_integer(),
           inline_editing?: boolean(),
           can_commit?: boolean(),
+          payload: map() | nil,
           focused_field: :discard_button | :commit_button | :cancel_button,
           status: :idle | :saving | :error,
           status_message: String.t() | nil
@@ -45,6 +49,10 @@ defmodule Strata.UI.Components.ConfirmModal do
   Returns the ordered visible action buttons for the modal.
   """
   @spec visible_buttons(t()) :: [atom()]
+  def visible_buttons(%__MODULE__{kind: kind})
+      when kind in [:confirm_safe_write_sql, :confirm_safe_commit],
+      do: [:commit_button, :cancel_button]
+
   def visible_buttons(%__MODULE__{can_commit?: true}),
     do: [:discard_button, :commit_button, :cancel_button]
 
@@ -58,6 +66,12 @@ defmodule Strata.UI.Components.ConfirmModal do
           t() | {:discard, t()} | {:commit, t()} | {:cancel, t()}
   def handle_key(%__MODULE__{} = modal, key) when key in [:esc, "n", "N"] do
     {:cancel, modal}
+  end
+
+  def handle_key(%__MODULE__{kind: kind, status: status} = modal, key)
+      when kind in [:confirm_safe_write_sql, :confirm_safe_commit] and key in ["y", "Y"] and
+             status != :saving do
+    {:commit, modal}
   end
 
   def handle_key(%__MODULE__{} = modal, key) when key in [:tab, :down, :right] do
@@ -132,6 +146,44 @@ defmodule Strata.UI.Components.ConfirmModal do
             "[ Discard & Refresh ]",
             "[ Save & Refresh ]",
             "Refreshing reloads from database and discards unsaved edits."
+          }
+
+        :confirm_safe_write_sql ->
+          sql_preview =
+            (get_in(modal.payload || %{}, [:sql]) || "")
+            |> String.replace(~r/\s+/, " ")
+            |> String.slice(0, 48)
+
+          reason = get_in(modal.payload || %{}, [:reason]) || "Mutating SQL statement"
+
+          {
+            "SAFE MODE CONFIRMATION",
+            [
+              %{
+                label: "Connection",
+                key: :tab_info,
+                value: modal.tab_name || "Database",
+                type: :info
+              },
+              %{label: "SQL", key: :dirty_info, value: sql_preview, type: :info}
+            ],
+            "",
+            "[ Run Query Anyway ]",
+            "🛡️ #{reason}"
+          }
+
+        :confirm_safe_commit ->
+          reason = get_in(modal.payload || %{}, [:reason]) || "Table write commit"
+
+          {
+            "SAFE MODE CONFIRMATION",
+            [
+              %{label: "Table", key: :tab_info, value: modal.tab_name || "Table", type: :info},
+              %{label: "Changes", key: :dirty_info, value: summary_text(modal), type: :info}
+            ],
+            "",
+            "[ Commit Changes ]",
+            "🛡️ #{reason}"
           }
 
         _ ->

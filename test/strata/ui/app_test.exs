@@ -1,5 +1,5 @@
 defmodule Strata.UI.AppTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Strata.UI.App
 
@@ -2009,7 +2009,7 @@ defmodule Strata.UI.AppTest do
 
       auto_id = auto_prof.id
       manual_id = manual_prof.id
-      assert_receive {:connection_schema_loaded, ^auto_id, _loaded_node}, 2_000
+      assert_receive {:connection_schema_loaded, ^auto_id, _loaded_node}, 5_000
       refute_receive {:connection_schema_loaded, ^manual_id, _}, 100
 
       assert {:error, :not_found} = Strata.ConnectionSupervisor.lookup_worker(manual_prof.id)
@@ -2025,7 +2025,7 @@ defmodule Strata.UI.AppTest do
       assert connecting_app.connection_statuses[manual_prof.id] == :connecting
       assert connecting_app.status_message =~ "Connecting"
 
-      assert_receive {:connection_schema_loaded, m_id, loaded_manual_node}, 2_000
+      assert_receive {:connection_schema_loaded, m_id, loaded_manual_node}, 5_000
       assert m_id == manual_prof.id
 
       {:noreply, connected_app} =

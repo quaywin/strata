@@ -15,11 +15,7 @@ defmodule Strata.UI.Components.SQLEditor do
   @multiline_comment_re ~r|\A/\*.*?\*/|s
   @single_quote_re ~r/\A'(?:[^'\\]|\\.)*'/
   @double_quote_re ~r/\A"(?:[^"\\]|\\.)*"/
-  @number_re ~r/^\d+(\.\d+)?/
   @ws_re ~r/^\s+/
-  @ident_re ~r/^[a-zA-Z_][a-zA-Z0-9_]*/
-  @op_re ~r/^(<=|>=|<>|!=|=|<|>|\+|\-|\*|\/)/
-  @punct_re ~r/^(,|\(|\)|;)/
 
   @type cursor :: {non_neg_integer(), non_neg_integer()}
   @type token :: %{type: atom(), text: String.t()}
@@ -34,85 +30,136 @@ defmodule Strata.UI.Components.SQLEditor do
 
   defp do_tokenize("", acc), do: Enum.reverse(acc)
 
-  defp do_tokenize(sql, acc) do
-    cond do
-      # Comments (-- ...)
-      String.starts_with?(sql, "--") ->
-        {comment, rest} = split_at_newline(sql)
-        do_tokenize(rest, [%{type: :comment, text: comment} | acc])
+  # Comments (-- ... and /* ... */)
+  defp do_tokenize(<<"--", _::binary>> = sql, acc) do
+    {comment, rest} = split_at_newline(sql)
+    do_tokenize(rest, [%{type: :comment, text: comment} | acc])
+  end
 
-      # Multi-line comments (/* ... */)
-      String.starts_with?(sql, "/*") ->
-        case Regex.run(@multiline_comment_re, sql) do
-          [matched] ->
-            rest = String.slice(sql, String.length(matched)..-1//1)
-            do_tokenize(rest, [%{type: :comment, text: matched} | acc])
+  defp do_tokenize(<<"/*", _::binary>> = sql, acc) do
+    case Regex.run(@multiline_comment_re, sql) do
+      [matched] ->
+        do_tokenize(rest_after_match(sql, matched), [%{type: :comment, text: matched} | acc])
 
-          nil ->
-            # Unclosed comment
-            do_tokenize("", [%{type: :comment, text: sql} | acc])
-        end
-
-      # Strings ('...' or "...")
-      String.starts_with?(sql, "'") ->
-        case Regex.run(@single_quote_re, sql) do
-          [matched] ->
-            rest = String.slice(sql, String.length(matched)..-1//1)
-            do_tokenize(rest, [%{type: :string, text: matched} | acc])
-
-          nil ->
-            {str, rest} = split_at_newline(sql)
-            do_tokenize(rest, [%{type: :string, text: str} | acc])
-        end
-
-      String.starts_with?(sql, "\"") ->
-        case Regex.run(@double_quote_re, sql) do
-          [matched] ->
-            rest = String.slice(sql, String.length(matched)..-1//1)
-            do_tokenize(rest, [%{type: :string, text: matched} | acc])
-
-          nil ->
-            {str, rest} = split_at_newline(sql)
-            do_tokenize(rest, [%{type: :string, text: str} | acc])
-        end
-
-      # Numbers (\d+(\.\d+)?)
-      matched = Regex.run(@number_re, sql) ->
-        [num | _] = matched
-        rest = String.slice(sql, String.length(num)..-1//1)
-        do_tokenize(rest, [%{type: :number, text: num} | acc])
-
-      # Whitespace
-      matched = Regex.run(@ws_re, sql) ->
-        [ws | _] = matched
-        rest = String.slice(sql, String.length(ws)..-1//1)
-        do_tokenize(rest, [%{type: :whitespace, text: ws} | acc])
-
-      # Identifiers / Words
-      matched = Regex.run(@ident_re, sql) ->
-        [word | _] = matched
-        rest = String.slice(sql, String.length(word)..-1//1)
-        type = if MapSet.member?(@keywords, String.upcase(word)), do: :keyword, else: :identifier
-        do_tokenize(rest, [%{type: type, text: word} | acc])
-
-      # Operators
-      matched = Regex.run(@op_re, sql) ->
-        [op | _] = matched
-        rest = String.slice(sql, String.length(op)..-1//1)
-        do_tokenize(rest, [%{type: :operator, text: op} | acc])
-
-      # Punctuation
-      matched = Regex.run(@punct_re, sql) ->
-        [punct | _] = matched
-        rest = String.slice(sql, String.length(punct)..-1//1)
-        do_tokenize(rest, [%{type: :punctuation, text: punct} | acc])
-
-      # Any single fallback character
-      true ->
-        char = String.first(sql)
-        rest = String.slice(sql, 1..-1//1)
-        do_tokenize(rest, [%{type: :unknown, text: char} | acc])
+      nil ->
+        do_tokenize("", [%{type: :comment, text: sql} | acc])
     end
+  end
+
+  # Strings ('...' or "...")
+  defp do_tokenize(<<?', _::binary>> = sql, acc) do
+    case Regex.run(@single_quote_re, sql) do
+      [matched] ->
+        do_tokenize(rest_after_match(sql, matched), [%{type: :string, text: matched} | acc])
+
+      nil ->
+        {str, rest} = split_at_newline(sql)
+        do_tokenize(rest, [%{type: :string, text: str} | acc])
+    end
+  end
+
+  defp do_tokenize(<<?", _::binary>> = sql, acc) do
+    case Regex.run(@double_quote_re, sql) do
+      [matched] ->
+        do_tokenize(rest_after_match(sql, matched), [%{type: :string, text: matched} | acc])
+
+      nil ->
+        {str, rest} = split_at_newline(sql)
+        do_tokenize(rest, [%{type: :string, text: str} | acc])
+    end
+  end
+
+  # Two-char operators
+  defp do_tokenize(<<op::binary-size(2), rest::binary>>, acc)
+       when op in ["<=", ">=", "<>", "!="] do
+    do_tokenize(rest, [%{type: :operator, text: op} | acc])
+  end
+
+  # Single-char operators
+  defp do_tokenize(<<c, rest::binary>>, acc) when c in [?=, ?<, ?>, ?+, ?-, ?*, ?/] do
+    do_tokenize(rest, [%{type: :operator, text: <<c>>} | acc])
+  end
+
+  # Punctuation
+  defp do_tokenize(<<c, rest::binary>>, acc) when c in [?,, ?(, ?), ?;] do
+    do_tokenize(rest, [%{type: :punctuation, text: <<c>>} | acc])
+  end
+
+  # ASCII whitespace span
+  defp do_tokenize(<<c, _::binary>> = sql, acc) when c in [?\s, ?\t, ?\n, ?\r] do
+    {ws, rest} = split_span(sql, :ws)
+    do_tokenize(rest, [%{type: :whitespace, text: ws} | acc])
+  end
+
+  # Numbers (\d+(\.\d+)?)
+  defp do_tokenize(<<c, _::binary>> = sql, acc) when c in ?0..?9 do
+    {num, rest} = split_number(sql)
+    do_tokenize(rest, [%{type: :number, text: num} | acc])
+  end
+
+  # Identifiers / Keywords ([a-zA-Z_][a-zA-Z0-9_]*)
+  defp do_tokenize(<<c, _::binary>> = sql, acc)
+       when c in ?a..?z or c in ?A..?Z or c == ?_ do
+    {word, rest} = split_span(sql, :ident)
+    type = if MapSet.member?(@keywords, String.upcase(word)), do: :keyword, else: :identifier
+    do_tokenize(rest, [%{type: type, text: word} | acc])
+  end
+
+  # Fallback for non-ASCII whitespace or unknown characters
+  defp do_tokenize(sql, acc) do
+    case Regex.run(@ws_re, sql) do
+      [ws | _] ->
+        do_tokenize(rest_after_match(sql, ws), [%{type: :whitespace, text: ws} | acc])
+
+      nil ->
+        case sql do
+          <<c::utf8, rest::binary>> ->
+            do_tokenize(rest, [%{type: :unknown, text: <<c::utf8>>} | acc])
+
+          <<byte, rest::binary>> ->
+            do_tokenize(rest, [%{type: :unknown, text: <<byte>>} | acc])
+        end
+    end
+  end
+
+  defp split_span(sql, kind) do
+    len = count_span(sql, kind, 0)
+    <<head::binary-size(^len), rest::binary>> = sql
+    {head, rest}
+  end
+
+  defp count_span(<<c, rest::binary>>, :ws, n) when c in [?\s, ?\t, ?\n, ?\r],
+    do: count_span(rest, :ws, n + 1)
+
+  defp count_span(<<c, rest::binary>>, :ident, n)
+       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c == ?_,
+       do: count_span(rest, :ident, n + 1)
+
+  defp count_span(_rest, _kind, n), do: n
+
+  defp split_number(sql) do
+    int_len = count_digits(sql, 0)
+    <<_::binary-size(^int_len), after_int::binary>> = sql
+
+    total_len =
+      case after_int do
+        <<?., d, _::binary>> when d in ?0..?9 ->
+          int_len + 1 + count_digits(binary_part(after_int, 1, byte_size(after_int) - 1), 0)
+
+        _ ->
+          int_len
+      end
+
+    <<num::binary-size(^total_len), rest::binary>> = sql
+    {num, rest}
+  end
+
+  defp count_digits(<<c, rest::binary>>, n) when c in ?0..?9, do: count_digits(rest, n + 1)
+  defp count_digits(_rest, n), do: n
+
+  defp rest_after_match(sql, matched) do
+    offset = byte_size(matched)
+    :erlang.binary_part(sql, offset, byte_size(sql) - offset)
   end
 
   defp split_at_newline(sql) do
@@ -391,6 +438,14 @@ defmodule Strata.UI.Components.SQLEditor do
           digits: pos_integer()
         }
   def visual_layout(content, cursor \\ {0, 0}, code_width \\ nil) do
+    Strata.UI.Cache.fetch_latest(
+      :sql_visual_layout_cache,
+      {content, cursor, code_width},
+      fn -> do_visual_layout(content, cursor, code_width) end
+    )
+  end
+
+  defp do_visual_layout(content, cursor, code_width) do
     logical_lines = String.split(content || "", "\n")
     total_logical = length(logical_lines)
     digits = gutter_digits(total_logical)
@@ -684,6 +739,7 @@ defmodule Strata.UI.Components.SQLEditor do
 
             updated_tab =
               %{active_tab | content: new_content, cursor: new_cursor}
+              |> push_undo(active_tab.content, active_tab.cursor, new_content)
               |> Map.put(:completion, new_comp)
               |> Map.put(:diagnostics, diags)
 
@@ -695,47 +751,56 @@ defmodule Strata.UI.Components.SQLEditor do
         comp.active? and key == :esc ->
           update_active_tab_completion(app, active_tab, %{comp | active?: false})
 
+        key == {:ctrl, "z"} ->
+          undo_active_tab(app, active_tab, editor_area)
+
+        key in [{:alt, "z"}, {:ctrl_shift, "z"}] ->
+          redo_active_tab(app, active_tab, editor_area)
+
         true ->
+          cur_content = Map.get(active_tab, :content, "") || ""
+          cur_cursor = Map.get(active_tab, :cursor, {0, 0}) || {0, 0}
+
           {new_content, new_cursor} =
             case key do
               char when is_binary(char) ->
-                insert_text(active_tab.content, active_tab.cursor, char)
+                insert_text(cur_content, cur_cursor, char)
 
               {:char, char} ->
-                insert_text(active_tab.content, active_tab.cursor, char)
+                insert_text(cur_content, cur_cursor, char)
 
               {:paste, text} ->
-                insert_text(active_tab.content, active_tab.cursor, text)
+                insert_text(cur_content, cur_cursor, text)
 
               {:ctrl, "k"} ->
                 {"", {0, 0}}
 
               :tab ->
-                insert_text(active_tab.content, active_tab.cursor, "  ")
+                insert_text(cur_content, cur_cursor, "  ")
 
               :enter ->
-                insert_text(active_tab.content, active_tab.cursor, "\n")
+                insert_text(cur_content, cur_cursor, "\n")
 
               :backspace ->
-                backspace(active_tab.content, active_tab.cursor)
+                backspace(cur_content, cur_cursor)
 
               :delete ->
-                delete_char(active_tab.content, active_tab.cursor)
+                delete_char(cur_content, cur_cursor)
 
               nav when nav in [:left, :right, :up, :down, :home, :end, :page_up, :page_down] ->
                 new_cursor =
                   if nav in [:up, :down, :page_up, :page_down] and
                        is_map(editor_area) and editor_area.height > 0 and editor_area.width > 0 do
-                    %{code_width: cw} = editor_metrics(active_tab.content, editor_area)
-                    move_cursor_visual(active_tab.content, active_tab.cursor, nav, cw)
+                    %{code_width: cw} = editor_metrics(cur_content, editor_area)
+                    move_cursor_visual(cur_content, cur_cursor, nav, cw)
                   else
-                    move_cursor(active_tab.content, active_tab.cursor, nav)
+                    move_cursor(cur_content, cur_cursor, nav)
                   end
 
-                {active_tab.content, new_cursor}
+                {cur_content, new_cursor}
 
               _other ->
-                {active_tab.content, active_tab.cursor}
+                {cur_content, cur_cursor}
             end
 
           editing_key? =
@@ -801,15 +866,108 @@ defmodule Strata.UI.Components.SQLEditor do
             end
 
           updated_tab =
-            %{active_tab | content: new_content, cursor: new_cursor}
-            |> Map.put(:completion, new_comp)
-            |> Map.put(:diagnostics, diags)
+            active_tab
+            |> Map.merge(%{
+              content: new_content,
+              cursor: new_cursor,
+              completion: new_comp,
+              diagnostics: diags
+            })
+            |> push_undo(cur_content, cur_cursor, new_content)
 
           ensure_cursor_visible(app, updated_tab, editor_area)
       end
     else
       app
     end
+  end
+
+  @max_undo_entries 50
+
+  @doc """
+  Pushes `{prev_content, prev_cursor}` onto `tab.undo_stack` when content changes.
+  """
+  @spec push_undo(map(), String.t(), cursor(), String.t()) :: map()
+  def push_undo(tab, prev_content, _prev_cursor, prev_content), do: tab
+
+  def push_undo(tab, prev_content, prev_cursor, _new_content) do
+    stack = Map.get(tab, :undo_stack, [])
+    next_stack = [{prev_content, prev_cursor} | stack] |> Enum.take(@max_undo_entries)
+
+    tab
+    |> Map.put(:undo_stack, next_stack)
+    |> Map.put(:redo_stack, [])
+  end
+
+  defp undo_active_tab(app, active_tab, editor_area) do
+    case Map.get(active_tab, :undo_stack, []) do
+      [{prev_content, prev_cursor} | rest_stack] ->
+        cur_content = Map.get(active_tab, :content, "") || ""
+        cur_cursor = Map.get(active_tab, :cursor, {0, 0}) || {0, 0}
+
+        next_redo =
+          [{cur_content, cur_cursor} | Map.get(active_tab, :redo_stack, [])]
+          |> Enum.take(@max_undo_entries)
+
+        diags = lint_sql_for_tab(app, active_tab, prev_content)
+
+        updated_tab =
+          Map.merge(active_tab, %{
+            content: prev_content,
+            cursor: prev_cursor,
+            undo_stack: rest_stack,
+            redo_stack: next_redo,
+            completion: %{active?: false, suggestions: [], selected_index: 0, prefix: ""},
+            diagnostics: diags
+          })
+
+        app
+        |> ensure_cursor_visible(updated_tab, editor_area)
+        |> Map.put(:status_message, "↩️ Undid SQL change")
+
+      [] ->
+        Map.put(app, :status_message, "Nothing to undo in SQL editor")
+    end
+  end
+
+  defp redo_active_tab(app, active_tab, editor_area) do
+    case Map.get(active_tab, :redo_stack, []) do
+      [{next_content, next_cursor} | rest_redo] ->
+        cur_content = Map.get(active_tab, :content, "") || ""
+        cur_cursor = Map.get(active_tab, :cursor, {0, 0}) || {0, 0}
+
+        next_undo =
+          [{cur_content, cur_cursor} | Map.get(active_tab, :undo_stack, [])]
+          |> Enum.take(@max_undo_entries)
+
+        diags = lint_sql_for_tab(app, active_tab, next_content)
+
+        updated_tab =
+          Map.merge(active_tab, %{
+            content: next_content,
+            cursor: next_cursor,
+            undo_stack: next_undo,
+            redo_stack: rest_redo,
+            completion: %{active?: false, suggestions: [], selected_index: 0, prefix: ""},
+            diagnostics: diags
+          })
+
+        app
+        |> ensure_cursor_visible(updated_tab, editor_area)
+        |> Map.put(:status_message, "↪️ Redid SQL change")
+
+      [] ->
+        Map.put(app, :status_message, "Nothing to redo in SQL editor")
+    end
+  end
+
+  defp lint_sql_for_tab(app, tab, sql) do
+    table_cols = Strata.DataStore.cached_columns(Map.get(tab, :profile_id))
+
+    SQLLinter.check(sql,
+      sidebar_nodes: app.sidebar_nodes,
+      table_columns: table_cols
+    )
   end
 
   defp clause_keyword_before_space?(before_cur) do
@@ -822,9 +980,15 @@ defmodule Strata.UI.Components.SQLEditor do
   end
 
   defp update_active_tab(app, updated_tab) do
+    bumped_tab =
+      case updated_tab do
+        %{editor_version: ev} when is_integer(ev) -> %{updated_tab | editor_version: ev + 1}
+        other -> other
+      end
+
     updated_tabs =
       Enum.map(app.tabs, fn t ->
-        if t.id == updated_tab.id, do: updated_tab, else: t
+        if t.id == bumped_tab.id, do: bumped_tab, else: t
       end)
 
     %{app | tabs: updated_tabs}

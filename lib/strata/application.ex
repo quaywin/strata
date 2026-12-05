@@ -6,33 +6,39 @@ defmodule Strata.Application do
   @impl true
   def start(_type, _args) do
     args = cli_args()
+    mcp_mode? = match?({:mcp, _}, Strata.CLI.parse_args(args))
 
-    if @env != :test and running_in_burrito?() do
+    if @env != :test and running_in_burrito?() and not mcp_mode? do
       Strata.CLI.handle_args(args)
     end
 
     if @env != :test do
       setup_file_logging()
 
-      if tui_terminal?() do
+      if tui_terminal?() or mcp_mode? do
         suppress_console_logging()
+      end
+
+      if tui_terminal?() and not mcp_mode? do
         install_signal_handler()
       end
     end
 
     base_children = [
       {Phoenix.PubSub, name: Strata.PubSub},
+      {Task.Supervisor, name: Strata.TaskSupervisor},
       Strata.SSHProfileStore,
       Strata.ConfigStore,
       Strata.AISettingsStore,
       Strata.WorkspaceStore,
+      Strata.QueryHistoryStore,
       Strata.DataStore,
       {Registry, keys: :unique, name: Strata.ConnectionRegistry},
       Strata.ConnectionSupervisor
     ]
 
     children =
-      if @env != :test and running_in_burrito?() and tui_terminal?() do
+      if @env != :test and not mcp_mode? and running_in_burrito?() and tui_terminal?() do
         burrito_child = %{
           id: Strata.BurritoTUI,
           start:
@@ -47,7 +53,16 @@ defmodule Strata.Application do
       end
 
     opts = [strategy: :one_for_one, name: Strata.Supervisor]
-    Supervisor.start_link(children, opts)
+    {:ok, sup} = Supervisor.start_link(children, opts)
+
+    if @env != :test and mcp_mode? and running_in_burrito?() do
+      spawn(fn ->
+        Strata.CLI.run_mcp()
+        System.halt(0)
+      end)
+    end
+
+    {:ok, sup}
   end
 
   defp cli_args do

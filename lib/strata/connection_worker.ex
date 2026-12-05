@@ -7,6 +7,7 @@ defmodule Strata.ConnectionWorker do
 
   alias Strata.ConnectionProfile
   alias Strata.ConnectionSupervisor
+  alias Strata.Core.EnvResolver
   alias Strata.SSHProfileStore
   alias Strata.SSHTunnel
 
@@ -45,6 +46,81 @@ defmodule Strata.ConnectionWorker do
       end
     else
       with_transient_worker(profile, fn pid -> execute_query(pid, sql, params) end)
+    end
+  end
+
+  @doc """
+  Returns true when `profile` supports a dedicated `:control` connection channel
+  distinct from `:query` (true for PostgreSQL, MySQL, and file-backed SQLite; false for `:memory:`).
+  """
+  @spec control_channel_supported?(ConnectionProfile.t()) :: boolean()
+  def control_channel_supported?(%ConnectionProfile{} = profile) do
+    driver = Strata.Adapter.normalize_driver(profile.driver)
+    !(driver == :sqlite and profile.database in [":memory:", "", nil])
+  end
+
+  @doc """
+  Executes a metadata/control SQL query on an isolated `:control` channel (sharing any open SSH
+  tunnel) so background schema refreshes and query cancellation never wait behind long queries.
+  Falls back to `:query` for `:sqlite` `:memory:` databases.
+  """
+  @spec execute_control_query_for_profile(ConnectionProfile.t(), String.t(), [term()]) ::
+          {:ok, map()} | {:error, term()}
+  def execute_control_query_for_profile(%ConnectionProfile{} = profile, sql, params \\ [])
+      when is_binary(sql) do
+    if control_channel_supported?(profile) and is_pid(Process.whereis(ConnectionSupervisor)) and
+         is_pid(Process.whereis(Strata.ConnectionRegistry)) do
+      case ConnectionSupervisor.get_or_start_worker(profile, channel: :control) do
+        {:ok, pid} -> execute_query(pid, sql, params)
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      execute_query_for_profile(profile, sql, params)
+    end
+  end
+
+  @doc """
+  Runs `fun.(worker_pid)` against the isolated `:control` worker when supported,
+  falling back to `with_worker/2` for `:sqlite` `:memory:`.
+  """
+  @spec with_control_worker(ConnectionProfile.t(), (pid() -> term())) ::
+          {:ok, term()} | {:error, term()}
+  def with_control_worker(%ConnectionProfile{} = profile, fun) when is_function(fun, 1) do
+    if control_channel_supported?(profile) and is_pid(Process.whereis(ConnectionSupervisor)) and
+         is_pid(Process.whereis(Strata.ConnectionRegistry)) do
+      case ConnectionSupervisor.get_or_start_worker(profile, channel: :control) do
+        {:ok, pid} -> {:ok, fun.(pid)}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      with_worker(profile, fun)
+    end
+  end
+
+  @doc """
+  Attempts to cancel an in-flight query running on the `:query` worker for `profile`
+  via the isolated `:control` channel (`pg_cancel_backend` on Postgres, `KILL QUERY` on MySQL).
+  """
+  @spec cancel_active_query(ConnectionProfile.t()) :: :ok | {:error, term()}
+  def cancel_active_query(%ConnectionProfile{} = profile) do
+    driver = Strata.Adapter.normalize_driver(profile.driver)
+    backend_pid = Strata.DataStore.get_backend_pid(profile.id)
+
+    case {driver, backend_pid} do
+      {:postgres, pid} when is_integer(pid) ->
+        case execute_control_query_for_profile(profile, "SELECT pg_cancel_backend($1)", [pid]) do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:mysql, pid} when is_integer(pid) ->
+        case execute_control_query_for_profile(profile, "KILL QUERY #{pid}", []) do
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+
+      _ ->
+        {:error, :cancel_not_supported}
     end
   end
 
@@ -131,7 +207,8 @@ defmodule Strata.ConnectionWorker do
   Tests connection for either a ConnectionProfile struct or a running worker PID.
   Returns `:ok` or `{:error, term()}`.
   """
-  def test_connection(%ConnectionProfile{} = profile) do
+  def test_connection(%ConnectionProfile{} = raw_profile) do
+    profile = EnvResolver.resolve_profile(raw_profile)
     driver = Strata.Adapter.normalize_driver(profile.driver)
     adapter = Strata.Adapter.for_driver(driver)
 
@@ -182,17 +259,18 @@ defmodule Strata.ConnectionWorker do
   # Server Callbacks
 
   @impl true
-  def init({%ConnectionProfile{} = profile, _opts}) do
+  def init({%ConnectionProfile{} = profile, opts}) do
     Process.flag(:trap_exit, true)
-    broadcast_status(profile.id, :connecting)
+    channel = Keyword.get(opts, :channel, :query)
+    broadcast_status(channel, profile.id, :connecting)
 
-    case connect_db(profile) do
+    case connect_db(profile, channel) do
       {:ok, state} ->
-        broadcast_status(profile.id, :connected)
+        broadcast_status(channel, profile.id, :connected)
         {:ok, Map.put(state, :status, :connected)}
 
       {:error, reason} ->
-        broadcast_status(profile.id, :disconnected)
+        broadcast_status(channel, profile.id, :disconnected)
         {:stop, reason}
     end
   end
@@ -261,13 +339,26 @@ defmodule Strata.ConnectionWorker do
 
   @impl true
   def handle_info({:EXIT, pid, _reason}, %{conn: pid} = state) when is_pid(pid) do
-    broadcast_status(state.profile.id, :disconnected)
+    channel = Map.get(state, :channel, :query)
+
+    if channel == :query do
+      Strata.DataStore.delete_backend_pid(state.profile.id)
+    end
+
+    broadcast_status(channel, state.profile.id, :disconnected)
     {:noreply, %{state | conn: nil, status: :disconnected}}
   end
 
   def handle_info({:EXIT, pid, _reason}, %{tunnel_pid: pid} = state) when is_pid(pid) do
+    channel = Map.get(state, :channel, :query)
     close_db(state.driver, state.conn)
-    broadcast_status(state.profile.id, :disconnected)
+
+    if channel == :query do
+      Strata.DataStore.delete_backend_pid(state.profile.id)
+      Strata.DataStore.delete_tunnel_endpoint(state.profile.id)
+    end
+
+    broadcast_status(channel, state.profile.id, :disconnected)
     {:noreply, %{state | conn: nil, tunnel_pid: nil, status: :disconnected}}
   end
 
@@ -275,13 +366,19 @@ defmodule Strata.ConnectionWorker do
 
   @impl true
   def terminate(_reason, state) do
+    channel = Map.get(state, :channel, :query)
     close_db(state.driver, state.conn)
 
     if Map.get(state, :tunnel_pid) do
+      if channel == :query, do: Strata.DataStore.delete_tunnel_endpoint(state.profile.id)
       SSHTunnel.stop(state.tunnel_pid)
     end
 
-    broadcast_status(state.profile.id, :disconnected)
+    if channel == :query do
+      Strata.DataStore.delete_backend_pid(state.profile.id)
+    end
+
+    broadcast_status(channel, state.profile.id, :disconnected)
     :ok
   end
 
@@ -299,21 +396,24 @@ defmodule Strata.ConnectionWorker do
   defp ensure_connected(state), do: {:ok, state}
 
   defp reconnect_db(state) do
+    channel = Map.get(state, :channel, :query)
+    if state.tunnel_pid, do: Strata.DataStore.delete_tunnel_endpoint(state.profile.id)
     cleanup_tunnel(state.tunnel_pid)
-    broadcast_status(state.profile.id, :connecting)
+    broadcast_status(channel, state.profile.id, :connecting)
 
-    case connect_db(state.profile) do
+    case connect_db(state.profile, channel) do
       {:ok, new_state} ->
-        broadcast_status(state.profile.id, :connected)
+        broadcast_status(channel, state.profile.id, :connected)
         {:ok, Map.put(new_state, :status, :connected)}
 
       {:error, reason} ->
-        broadcast_status(state.profile.id, :disconnected)
+        if channel == :query, do: Strata.DataStore.delete_backend_pid(state.profile.id)
+        broadcast_status(channel, state.profile.id, :disconnected)
         {:error, reason, %{state | conn: nil, tunnel_pid: nil, status: :disconnected}}
     end
   end
 
-  defp broadcast_status(profile_id, status) do
+  defp broadcast_status(:query, profile_id, status) do
     if is_binary(profile_id) && Process.whereis(Strata.PubSub) do
       Phoenix.PubSub.broadcast(
         Strata.PubSub,
@@ -323,6 +423,8 @@ defmodule Strata.ConnectionWorker do
     end
   end
 
+  defp broadcast_status(_channel, _profile_id, _status), do: :ok
+
   defp probe_query(pid) do
     driver = get_driver(pid)
     adapter = Strata.Adapter.for_driver(driver)
@@ -331,17 +433,27 @@ defmodule Strata.ConnectionWorker do
     _ -> "SELECT 1"
   end
 
-  defp connect_db(%ConnectionProfile{} = profile) do
+  defp connect_db(%ConnectionProfile{} = raw_profile, channel) do
+    profile = EnvResolver.resolve_profile(raw_profile)
     driver = Strata.Adapter.normalize_driver(profile.driver)
 
-    with {:ok, host, port, tunnel_pid} <- setup_network(profile, driver) do
+    with {:ok, host, port, tunnel_pid} <- setup_network_for_channel(profile, driver, channel) do
       try do
         adapter = Strata.Adapter.for_driver(driver)
 
         case adapter.connect(profile, host, port) do
           {:ok, conn} ->
+            if channel == :query do
+              if is_pid(tunnel_pid) do
+                Strata.DataStore.put_tunnel_endpoint(profile.id, host, port, tunnel_pid)
+              end
+
+              Strata.DataStore.put_backend_pid(profile.id, fetch_backend_pid(driver, conn))
+            end
+
             {:ok,
              %{
+               channel: channel,
                driver: driver,
                adapter: adapter,
                conn: conn,
@@ -360,6 +472,40 @@ defmodule Strata.ConnectionWorker do
       end
     end
   end
+
+  defp setup_network_for_channel(%ConnectionProfile{} = profile, _driver, :control) do
+    case Strata.DataStore.get_tunnel_endpoint(profile.id) do
+      {:ok, host, port} ->
+        {:ok, host, port, nil}
+
+      :miss ->
+        setup_network(profile, Strata.Adapter.normalize_driver(profile.driver))
+    end
+  end
+
+  defp setup_network_for_channel(profile, driver, _channel) do
+    setup_network(profile, driver)
+  end
+
+  defp fetch_backend_pid(:postgres, conn) do
+    case run_query(:postgres, conn, "SELECT pg_backend_pid()", []) do
+      {:ok, %{rows: [[pid | _] | _]}} when is_integer(pid) -> pid
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp fetch_backend_pid(:mysql, conn) do
+    case run_query(:mysql, conn, "SELECT CONNECTION_ID()", []) do
+      {:ok, %{rows: [[pid | _] | _]}} when is_integer(pid) -> pid
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp fetch_backend_pid(_driver, _conn), do: nil
 
   defp setup_network(%ConnectionProfile{ssh: ssh} = profile, driver) when is_map(ssh) do
     ssh_host = to_string(Map.get(ssh, :host) || "") |> String.trim()
@@ -406,7 +552,7 @@ defmodule Strata.ConnectionWorker do
     target_host = profile.host || "localhost"
     target_port = profile.port || Strata.Adapter.default_port(driver)
 
-    case SSHTunnel.connect(ssh_profile, target_host, target_port) do
+    case SSHTunnel.connect(EnvResolver.resolve_ssh_profile(ssh_profile), target_host, target_port) do
       {:ok, local_port, tunnel_pid} ->
         {:ok, "127.0.0.1", local_port, tunnel_pid}
 

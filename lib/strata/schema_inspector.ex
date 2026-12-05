@@ -12,7 +12,7 @@ defmodule Strata.SchemaInspector do
   Returns tree nodes for Sidebar.
   """
   def fetch_tree_nodes(%ConnectionProfile{} = profile, opts \\ []) do
-    case ConnectionWorker.with_worker(profile, fn worker ->
+    case ConnectionWorker.with_control_worker(profile, fn worker ->
            build_online_nodes(profile, worker, opts)
          end) do
       {:ok, node} ->
@@ -436,7 +436,7 @@ defmodule Strata.SchemaInspector do
   def fetch_table_schema(%Strata.ConnectionProfile{} = profile, table_name, opts) do
     schema = Keyword.get(opts, :schema)
 
-    case ConnectionWorker.with_worker(profile, fn worker ->
+    case ConnectionWorker.with_control_worker(profile, fn worker ->
            fetch_table_schema_with_worker(worker, profile.driver, table_name, schema)
          end) do
       {:ok, result} -> result
@@ -608,7 +608,7 @@ defmodule Strata.SchemaInspector do
   @spec fetch_all_columns(ConnectionProfile.t()) ::
           {:ok, [{String.t() | nil, String.t(), [String.t()]}]} | {:error, term()}
   def fetch_all_columns(%ConnectionProfile{} = profile) do
-    case ConnectionWorker.with_worker(profile, fn worker ->
+    case ConnectionWorker.with_control_worker(profile, fn worker ->
            fetch_all_columns_with_worker(worker, profile.driver)
          end) do
       {:ok, res} -> res

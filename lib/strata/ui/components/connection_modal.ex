@@ -6,8 +6,10 @@ defmodule Strata.UI.Components.ConnectionModal do
   """
 
   alias Strata.ConnectionProfile
+  alias Strata.Core.{EnvResolver, SafeMode}
 
   @drivers [:postgres, :mysql, :sqlite]
+  @safety_modes [:unrestricted, :confirm_writes, :read_only]
   @base_fields [
     :name,
     :driver,
@@ -18,6 +20,7 @@ defmodule Strata.UI.Components.ConnectionModal do
     :password,
     :ssl,
     :auto_connect,
+    :safety_mode,
     :ssh_profile_id
   ]
   @manual_ssh_fields [
@@ -57,6 +60,7 @@ defmodule Strata.UI.Components.ConnectionModal do
     password: "",
     ssl: false,
     auto_connect: false,
+    safety_mode: :unrestricted,
     ssh_mode: :none,
     ssh_profile_id: nil,
     ssh_host: "",
@@ -80,6 +84,7 @@ defmodule Strata.UI.Components.ConnectionModal do
           password: String.t(),
           ssl: boolean(),
           auto_connect: boolean(),
+          safety_mode: SafeMode.mode(),
           ssh_mode: :none | :profile | :manual,
           ssh_profile_id: String.t() | nil,
           ssh_host: String.t(),
@@ -134,6 +139,7 @@ defmodule Strata.UI.Components.ConnectionModal do
           password: profile.password || "",
           ssl: Map.get(profile.options || %{}, :ssl, false),
           auto_connect: Map.get(profile, :auto_connect, false) == true,
+          safety_mode: SafeMode.mode(profile),
           ssh_mode: ssh_mode,
           ssh_profile_id: ssh_id,
           ssh_host: ssh_host,
@@ -231,7 +237,7 @@ defmodule Strata.UI.Components.ConnectionModal do
       ssh_profile_id: ssh_profile_id,
       ssh: ssh,
       auto_connect: modal.auto_connect == true,
-      options: %{ssl: modal.ssl}
+      options: %{ssl: modal.ssl, safety_mode: SafeMode.normalize_mode(modal.safety_mode)}
     }
   end
 
@@ -239,7 +245,7 @@ defmodule Strata.UI.Components.ConnectionModal do
   Returns the visible ordered field keys for the given driver or `ConnectionModal` struct.
   """
   def visible_fields(%__MODULE__{driver: :sqlite}),
-    do: [:name, :driver, :database, :auto_connect] ++ @button_fields
+    do: [:name, :driver, :database, :auto_connect, :safety_mode] ++ @button_fields
 
   def visible_fields(%__MODULE__{ssh_mode: :manual}),
     do: @base_fields ++ @manual_ssh_fields ++ @button_fields
@@ -248,7 +254,7 @@ defmodule Strata.UI.Components.ConnectionModal do
     do: @base_fields ++ @button_fields
 
   def visible_fields(:sqlite),
-    do: [:name, :driver, :database, :auto_connect] ++ @button_fields
+    do: [:name, :driver, :database, :auto_connect, :safety_mode] ++ @button_fields
 
   def visible_fields(_driver),
     do: @base_fields ++ @button_fields
@@ -374,6 +380,16 @@ defmodule Strata.UI.Components.ConnectionModal do
   def handle_key(%__MODULE__{focused_field: :auto_connect} = modal, key)
       when key in [:space, :enter, :right, :left] do
     %{modal | auto_connect: not modal.auto_connect}
+  end
+
+  # Safe mode cycling: Unrestricted -> Confirm Writes -> Read-Only
+  def handle_key(%__MODULE__{focused_field: :safety_mode} = modal, key)
+      when key in [:right, :left, :space, :enter] do
+    current = SafeMode.normalize_mode(modal.safety_mode)
+    idx = Enum.find_index(@safety_modes, &(&1 == current)) || 0
+    delta = if key == :left, do: -1, else: 1
+    next = Enum.at(@safety_modes, rem(idx + delta + length(@safety_modes), length(@safety_modes)))
+    %{modal | safety_mode: next}
   end
 
   # SSH tunnel cycling: (None) -> Manual -> ~/.ssh/config profiles
@@ -512,6 +528,14 @@ defmodule Strata.UI.Components.ConnectionModal do
     end)
   end
 
+  def dropdown_options(%__MODULE__{} = modal, :safety_mode) do
+    current = SafeMode.normalize_mode(modal.safety_mode)
+
+    Enum.map(@safety_modes, fn mode ->
+      %{value: mode, label: SafeMode.label(mode), selected?: mode == current}
+    end)
+  end
+
   def dropdown_options(%__MODULE__{} = modal, :ssh_profile_id) do
     current = current_ssh_option(modal)
     profiles = list_ssh_profiles()
@@ -547,6 +571,10 @@ defmodule Strata.UI.Components.ConnectionModal do
   def apply_dropdown_selection(%__MODULE__{} = modal, :driver, driver)
       when driver in @drivers do
     apply_driver(modal, driver)
+  end
+
+  def apply_dropdown_selection(%__MODULE__{} = modal, :safety_mode, mode) do
+    %{modal | safety_mode: SafeMode.normalize_mode(mode)}
   end
 
   def apply_dropdown_selection(%__MODULE__{} = modal, :ssh_profile_id, selection) do
@@ -681,6 +709,13 @@ defmodule Strata.UI.Components.ConnectionModal do
         value: if(modal.auto_connect, do: "Enabled (On Startup)", else: "Disabled (Manual)"),
         type: :toggle
       },
+      safety_mode: %{
+        label: "Safe Mode",
+        key: :safety_mode,
+        value: SafeMode.label(modal.safety_mode),
+        type: :select,
+        options: Enum.map(@safety_modes, &SafeMode.label/1)
+      },
       ssh_profile_id: %{
         label: "SSH Tunnel",
         key: :ssh_profile_id,
@@ -723,13 +758,35 @@ defmodule Strata.UI.Components.ConnectionModal do
 
     fields = Enum.map(visible_fields(modal), &Map.fetch!(all_field_defs, &1))
 
+    has_env_vars? =
+      Enum.any?(
+        [
+          modal.host,
+          modal.database,
+          modal.username,
+          modal.password,
+          modal.ssh_host,
+          modal.ssh_username,
+          modal.ssh_password,
+          modal.ssh_identity_file
+        ],
+        &EnvResolver.has_env_placeholder?/1
+      )
+
+    status_message =
+      modal.status_message ||
+        if(has_env_vars?,
+          do: "🌿 Env placeholders (${VAR}) detected — resolved dynamically at connect time",
+          else: nil
+        )
+
     %{
       title: "CONNECTION PROFILE (" <> String.upcase(Atom.to_string(modal.driver)) <> ")",
       area: area,
       focused_field: modal.focused_field,
       fields: fields,
       status: modal.status,
-      status_message: modal.status_message
+      status_message: status_message
     }
   end
 

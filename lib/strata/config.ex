@@ -10,6 +10,8 @@ defmodule Strata.Config do
   @default_ssh_file "ssh_profiles.db"
   @default_ai_file "ai_settings.json"
   @default_workspace_file "workspace.json"
+  @default_history_file "query_history.json"
+  @default_socket_file "strata.sock"
 
   @doc """
   Returns the path to the main configuration database file.
@@ -67,6 +69,42 @@ defmodule Strata.Config do
     else
       System.get_env("STRATA_WORKSPACE_PATH") ||
         Path.join(Path.expand(@default_dir), @default_workspace_file)
+    end
+  end
+
+  @doc """
+  Returns the path to the persisted SQL Query History & Saved Queries JSON file.
+  """
+  def query_history_path do
+    if @env == :test do
+      Path.join(System.tmp_dir!(), "strata_test_query_history.json")
+    else
+      System.get_env("STRATA_QUERY_HISTORY_PATH") ||
+        Path.join(Path.expand(@default_dir), @default_history_file)
+    end
+  end
+
+  @doc """
+  Returns the path to the live TUI Unix domain IPC socket (`~/.strata/strata.sock`).
+  """
+  def live_socket_path do
+    if @env == :test do
+      Path.join(System.tmp_dir!(), "strata_test_live.sock")
+    else
+      System.get_env("STRATA_LIVE_SOCKET_PATH") ||
+        Path.join(Path.expand(@default_dir), @default_socket_file)
+    end
+  end
+
+  @doc """
+  Returns the directory storing per-instance LiveBridge Unix domain sockets.
+  """
+  def live_sockets_dir do
+    if @env == :test do
+      Path.join(System.tmp_dir!(), "strata_test_sockets")
+    else
+      System.get_env("STRATA_LIVE_SOCKETS_DIR") ||
+        Path.join(Path.expand(@default_dir), "sockets")
     end
   end
 end

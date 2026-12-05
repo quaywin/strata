@@ -1,5 +1,5 @@
 defmodule Strata.UI.Components.SQLEditorTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Strata.UI.App
   alias Strata.UI.Components.SQLEditor
@@ -197,6 +197,7 @@ defmodule Strata.UI.Components.SQLEditorTest do
 
     test "Ctrl+Space opens clause-aware suggestions and linting detects bad columns or unclosed parens" do
       Strata.DataStore.put_columns_cache("c_ed_test", "public", "users", ["id", "email"])
+      on_exit(fn -> Strata.DataStore.invalidate_connection_cache("c_ed_test") end)
 
       app =
         App.new(focus: :editor)

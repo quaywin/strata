@@ -54,6 +54,23 @@ defmodule Strata.Formatter do
   end
 
   @doc """
+  Normalizes a database cell value for JSON serialization (`nil`, booleans, and numbers stay typed;
+  strings, binary UUIDs, structs, and complex values are formatted safely).
+  """
+  @spec sanitize_json_value(term()) :: term()
+  def sanitize_json_value(nil), do: nil
+  def sanitize_json_value(v) when is_boolean(v) or is_number(v), do: v
+  def sanitize_json_value(v), do: sanitize_cell(v)
+
+  @doc """
+  Normalizes a 2D list of rows for JSON payloads across MCP tools and LiveBridge IPC.
+  """
+  @spec sanitize_json_rows([list()]) :: [list()]
+  def sanitize_json_rows(rows) when is_list(rows) do
+    Enum.map(rows, fn row -> Enum.map(row, &sanitize_json_value/1) end)
+  end
+
+  @doc """
   Formats a cell value into a clean ExRatatui.Text.Span struct with plain text styling,
   truncating oversized strings/JSON early according to `col_w`.
   """

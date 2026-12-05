@@ -4,6 +4,11 @@ defmodule Strata.ConfigStoreTest do
   alias Strata.{ConfigStore, ConnectionProfile, SSHProfileStore, SSHProfile}
 
   test "stores and retrieves DB connection and SSH profiles" do
+    on_exit(fn ->
+      ConfigStore.delete_profile("conn1")
+      SSHProfileStore.delete_profile("ssh1")
+    end)
+
     ssh_prof = %SSHProfile{
       id: "ssh1",
       name: "My Server",

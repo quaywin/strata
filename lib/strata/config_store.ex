@@ -15,7 +15,8 @@ defmodule Strata.ConfigStore do
     "ssl_opts" => :ssl_opts,
     "timeout" => :timeout,
     "connect_timeout" => :connect_timeout,
-    "pool_size" => :pool_size
+    "pool_size" => :pool_size,
+    "safety_mode" => :safety_mode
   }
 
   # Client API
@@ -367,8 +368,14 @@ defmodule Strata.ConfigStore do
       key_str = to_string(k)
 
       case Map.fetch(@allowed_option_keys, key_str) do
-        {:ok, atom_key} -> Map.put(acc, atom_key, v)
-        :error -> acc
+        {:ok, :safety_mode} ->
+          Map.put(acc, :safety_mode, Strata.Core.SafeMode.normalize_mode(v))
+
+        {:ok, atom_key} ->
+          Map.put(acc, atom_key, v)
+
+        :error ->
+          acc
       end
     end)
   end

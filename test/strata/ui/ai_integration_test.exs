@@ -1,5 +1,5 @@
 defmodule Strata.UI.AIIntegrationTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Strata.AISettings
   alias Strata.UI.App

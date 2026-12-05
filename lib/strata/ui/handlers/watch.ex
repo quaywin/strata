@@ -1,0 +1,367 @@
+defmodule Strata.UI.Handlers.Watch do
+  @moduledoc """
+  Live Watch Mode handler with coalesced polling (`Process.send_after`), optional
+  PostgreSQL `Postgrex.Notifications` push triggers (`LISTEN strata_watch_<table>`),
+  and cell-level diff highlighting (`DataGrid.diff_cells`).
+  """
+
+  alias Strata.Core.{EnvResolver, SafeMode}
+  alias Strata.{ConnectionProfile, DataStore, TaskRunner}
+  alias Strata.UI.Components.{DataGrid, Sidebar}
+  alias Strata.UI.StateHelpers
+
+  @doc """
+  Toggles live Watch Mode on the active `:table` or `:query` tab.
+  """
+  @spec toggle_watch_mode(map(), keyword()) :: map()
+  def toggle_watch_mode(app, opts \\ []) do
+    app = StateHelpers.persist_active_tab(app)
+    tab = StateHelpers.active_tab(app)
+    interval_ms = Keyword.get(opts, :interval_ms, 2_000)
+    watch_limit = Keyword.get(opts, :watch_limit, 100)
+
+    cond do
+      is_nil(tab) ->
+        %{app | status_message: "⚠️ No active tab to watch"}
+
+      Map.get(tab, :watch_enabled?, false) ->
+        stop_watch_resources(tab)
+
+        grid =
+          if tab.datagrid_state,
+            do: %{
+              tab.datagrid_state
+              | diff_cells: MapSet.new(),
+                version: tab.datagrid_state.version + 1
+            },
+            else: nil
+
+        app
+        |> StateHelpers.update_tab_by_id(tab.id, fn t ->
+          Map.merge(t, %{
+            watch_enabled?: false,
+            watch_pending?: false,
+            watch_timer: nil,
+            watch_listener_pid: nil,
+            datagrid_state: grid
+          })
+        end)
+        |> then(fn s ->
+          if grid && s.active_tab_id == tab.id, do: %{s | datagrid_state: grid}, else: s
+        end)
+        |> Map.put(:status_message, "👁️ Watch Mode paused")
+
+      tab.kind == :table and is_binary(Map.get(tab, :table_name) || app.selected_table) ->
+        stop_watch_resources(tab)
+        profile = StateHelpers.resolve_tab_profile(app, tab)
+        tbl = Map.get(tab, :table_name) || app.selected_table
+        listener_pid = maybe_start_pg_listener(profile, tab.id, tbl, opts)
+        effective_interval = if listener_pid, do: max(interval_ms, 5_000), else: interval_ms
+        next_timer = Process.send_after(self(), {:watch_tick, tab.id}, effective_interval)
+
+        listen_note =
+          if listener_pid,
+            do: "PG LISTEN active (fallback Poll #{div(effective_interval, 1000)}s)",
+            else: "Poll #{div(effective_interval, 1000)}s"
+
+        app
+        |> StateHelpers.update_tab_by_id(tab.id, fn t ->
+          Map.merge(t, %{
+            watch_enabled?: true,
+            watch_interval_ms: effective_interval,
+            watch_limit: watch_limit,
+            watch_pending?: false,
+            watch_timer: next_timer,
+            watch_listener_pid: listener_pid
+          })
+        end)
+        |> Map.put(
+          :status_message,
+          "👁️ Watch Mode active (#{listen_note} · cap #{watch_limit} rows · W to stop)"
+        )
+
+      tab.kind == :query and
+          String.trim(Map.get(tab, :executed_sql) || Map.get(tab, :content) || "") != "" ->
+        sql = String.trim(Map.get(tab, :executed_sql) || Map.get(tab, :content) || "")
+        profile = StateHelpers.resolve_tab_profile(app, tab)
+
+        case SafeMode.check_sql(profile || %ConnectionProfile{}, sql, force_read_only: true) do
+          :ok ->
+            stop_watch_resources(tab)
+            next_timer = Process.send_after(self(), {:watch_tick, tab.id}, interval_ms)
+
+            app
+            |> StateHelpers.update_tab_by_id(tab.id, fn t ->
+              Map.merge(t, %{
+                executed_sql: sql,
+                watch_enabled?: true,
+                watch_interval_ms: interval_ms,
+                watch_limit: watch_limit,
+                watch_pending?: false,
+                watch_timer: next_timer,
+                watch_listener_pid: nil
+              })
+            end)
+            |> Map.put(
+              :status_message,
+              "👁️ Watch Mode active (Poll #{div(interval_ms, 1000)}s · cap #{watch_limit} rows · W to stop)"
+            )
+
+          {:error, {:safe_mode_blocked, msg}} ->
+            %{app | status_message: "🔒 Watch Mode only permits read-only SELECT queries (#{msg})"}
+        end
+
+      true ->
+        %{app | status_message: "⚠️ Run a SELECT query or open a table before starting Watch Mode"}
+    end
+  end
+
+  @doc "Cancels Watch timers and stops any active PG notification listener for `tab`."
+  @spec stop_watch_for_tab(map() | nil) :: :ok
+  def stop_watch_for_tab(nil), do: :ok
+  def stop_watch_for_tab(tab), do: stop_watch_resources(tab)
+
+  @doc "Coalesced poll tick handler for Watch Mode."
+  @spec handle_watch_tick(map(), String.t()) :: map()
+  def handle_watch_tick(state, tab_id) do
+    trigger_watch_refresh(state, tab_id, reschedule?: true)
+  end
+
+  @doc "Handles push notification `{:watch_notify, tab_id, payload}` from `Postgrex.Notifications`."
+  @spec handle_watch_notify(map(), String.t(), term()) :: map()
+  def handle_watch_notify(state, tab_id, _payload) do
+    trigger_watch_refresh(state, tab_id, reschedule?: false)
+  end
+
+  @doc "Applies `:watch_result_loaded` snapshot and highlights changed cells via `diff_cells`."
+  @spec handle_watch_result(map(), String.t(), {:ok, map()} | {:error, term()}) :: map()
+  def handle_watch_result(state, tab_id, result) do
+    tab = Enum.find(state.tabs || [], &(&1.id == tab_id))
+
+    if is_nil(tab) do
+      state
+    else
+      case result do
+        {:ok, %{columns: cols, rows: new_rows} = res_map} ->
+          old_grid =
+            if state.active_tab_id == tab_id,
+              do: state.datagrid_state,
+              else: Map.get(tab, :datagrid_state)
+
+          old_rows =
+            if match?(%DataGrid{}, old_grid) do
+              watch_cap = max(Map.get(tab, :watch_limit, 100) || 100, length(new_rows))
+              DataGrid.effective_rows_slice(old_grid, 0, watch_cap)
+            else
+              []
+            end
+
+          pks = (old_grid && old_grid.primary_keys) || []
+
+          pk_indices =
+            Enum.flat_map(pks, fn pk ->
+              case Enum.find_index(cols, &(to_string(&1) == to_string(pk))) do
+                nil -> []
+                idx -> [idx]
+              end
+            end)
+
+          diff_cells =
+            if (old_rows != [] and old_grid) && old_grid.columns == cols do
+              DataGrid.compute_diff_cells(old_rows, new_rows, pk_indices)
+            else
+              MapSet.new()
+            end
+
+          has_more? = Map.get(res_map, :has_more, false)
+
+          new_grid =
+            DataGrid.new(cols, new_rows,
+              has_more: has_more?,
+              loading_more: false,
+              primary_keys: pks,
+              sort_by: old_grid && old_grid.sort_by,
+              scroll_offset: (old_grid && old_grid.scroll_offset) || 0,
+              col_offset: (old_grid && old_grid.col_offset) || 0,
+              selected_cell: (old_grid && old_grid.selected_cell) || {0, 0},
+              mode: (old_grid && old_grid.mode) || :browsing,
+              diff_cells: diff_cells
+            )
+            |> DataGrid.maybe_promote_to_ets(tab_id)
+
+          diff_cnt = MapSet.size(diff_cells)
+
+          status_msg =
+            if diff_cnt > 0,
+              do: "👁️ Watch update: #{diff_cnt} cell(s) changed",
+              else: "👁️ Watch active (#{DataGrid.base_row_count(new_grid)} rows · no changes)"
+
+          state
+          |> StateHelpers.update_tab_by_id(tab_id, fn t ->
+            Map.merge(t, %{watch_pending?: false, datagrid_state: new_grid})
+          end)
+          |> then(fn s ->
+            if s.active_tab_id == tab_id, do: %{s | datagrid_state: new_grid}, else: s
+          end)
+          |> Map.put(:status_message, status_msg)
+
+        {:error, reason} ->
+          msg = Strata.Formatter.format_error(reason)
+
+          state
+          |> StateHelpers.update_tab_by_id(tab_id, &Map.put(&1, :watch_pending?, false))
+          |> Map.put(:status_message, "⚠️ Watch refresh error: #{msg}")
+      end
+    end
+  end
+
+  # --- Private Helpers ---
+
+  defp trigger_watch_refresh(state, tab_id, opts) do
+    reschedule? = Keyword.get(opts, :reschedule?, true)
+    tab = Enum.find(state.tabs || [], &(&1.id == tab_id))
+
+    cond do
+      is_nil(tab) or not Map.get(tab, :watch_enabled?, false) ->
+        state
+
+      Map.get(tab, :watch_pending?, false) ->
+        if reschedule? do
+          interval = Map.get(tab, :watch_interval_ms, 2_000)
+          next_timer = Process.send_after(self(), {:watch_tick, tab_id}, interval)
+          StateHelpers.update_tab_by_id(state, tab_id, &Map.put(&1, :watch_timer, next_timer))
+        else
+          state
+        end
+
+      true ->
+        profile = StateHelpers.resolve_tab_profile(state, tab)
+        interval = Map.get(tab, :watch_interval_ms, 2_000)
+
+        next_timer =
+          if reschedule?,
+            do: Process.send_after(self(), {:watch_tick, tab_id}, interval),
+            else: Map.get(tab, :watch_timer)
+
+        caller = self()
+        sql = build_watch_sql(tab, profile)
+        watch_limit = Map.get(tab, :watch_limit, 100) || 100
+
+        if profile && is_binary(sql) && sql != "" do
+          TaskRunner.start(fn ->
+            res = Strata.Core.QueryService.execute_paginated(profile, sql, watch_limit)
+            send(caller, {:watch_result_loaded, tab_id, res})
+          end)
+
+          StateHelpers.update_tab_by_id(state, tab_id, fn t ->
+            Map.merge(t, %{watch_pending?: true, watch_timer: next_timer})
+          end)
+        else
+          StateHelpers.update_tab_by_id(state, tab_id, &Map.put(&1, :watch_timer, next_timer))
+        end
+    end
+  end
+
+  defp stop_watch_resources(tab) do
+    if timer = Map.get(tab, :watch_timer), do: Process.cancel_timer(timer)
+
+    if lpid = Map.get(tab, :watch_listener_pid) do
+      if is_pid(lpid) and Process.alive?(lpid) do
+        send(lpid, :stop)
+      end
+    end
+
+    :ok
+  end
+
+  defp maybe_start_pg_listener(
+         %ConnectionProfile{driver: driver} = raw_profile,
+         tab_id,
+         table_name,
+         opts
+       )
+       when is_binary(table_name) and table_name != "" do
+    if Strata.Adapter.normalize_driver(driver) == :postgres and
+         Keyword.get(opts, :pg_listen, true) do
+      app_pid = self()
+      channel = sanitize_pg_channel("strata_watch_" <> table_name)
+      resolved = EnvResolver.resolve_profile(raw_profile)
+
+      {host, port} =
+        case DataStore.get_tunnel_endpoint(resolved.id) do
+          {:ok, h, p} -> {h, p}
+          :miss -> {resolved.host || "localhost", resolved.port || 5432}
+        end
+
+      pg_opts = Strata.Adapter.Postgres.pg_opts(resolved, host, port)
+
+      spawn(fn ->
+        run_pg_notification_loop(pg_opts, channel, tab_id, app_pid)
+      end)
+    else
+      nil
+    end
+  end
+
+  defp maybe_start_pg_listener(_profile, _tab_id, _table_name, _opts), do: nil
+
+  defp run_pg_notification_loop(pg_opts, channel, tab_id, app_pid) do
+    _ = Application.ensure_all_started(:postgrex)
+
+    with {:ok, pid} <- Postgrex.Notifications.start_link(pg_opts),
+         {:ok, ref} <- Postgrex.Notifications.listen(pid, channel) do
+      app_ref = Process.monitor(app_pid)
+      pg_listen_loop(pid, ref, app_ref, tab_id, app_pid)
+    else
+      _ -> :ok
+    end
+  catch
+    _, _ -> :ok
+  end
+
+  defp pg_listen_loop(notif_pid, ref, app_ref, tab_id, app_pid) do
+    receive do
+      {:notification, ^notif_pid, ^ref, _channel, payload} ->
+        send(app_pid, {:watch_notify, tab_id, payload})
+        pg_listen_loop(notif_pid, ref, app_ref, tab_id, app_pid)
+
+      {:DOWN, ^app_ref, :process, ^app_pid, _reason} ->
+        stop_pg_notif(notif_pid)
+
+      :stop ->
+        stop_pg_notif(notif_pid)
+    end
+  end
+
+  defp stop_pg_notif(pid) when is_pid(pid) do
+    if Process.alive?(pid), do: GenServer.stop(pid, :normal, 500)
+  catch
+    _, _ -> :ok
+  end
+
+  defp sanitize_pg_channel(name) do
+    name
+    |> String.downcase()
+    |> String.replace(~r/[^a-z0-9_]/, "_")
+    |> String.slice(0, 60)
+  end
+
+  defp build_watch_sql(%{kind: :query} = tab, _profile) do
+    String.trim(Map.get(tab, :executed_sql) || Map.get(tab, :content) || "")
+  end
+
+  defp build_watch_sql(%{kind: :table} = tab, %ConnectionProfile{} = profile) do
+    tbl = Map.get(tab, :table_name)
+    schema = Map.get(tab, :schema)
+    qualified = Sidebar.qualify_table(profile.driver, tbl, schema)
+    filter = Map.get(tab, :active_filter)
+
+    if is_map(filter) and is_binary(Map.get(filter, :where_clause)) do
+      "SELECT * FROM #{qualified} WHERE #{filter.where_clause}"
+    else
+      "SELECT * FROM #{qualified}"
+    end
+  end
+
+  defp build_watch_sql(_, _), do: nil
+end

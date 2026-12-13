@@ -3,6 +3,8 @@ defmodule Strata.UI.Components.SaveBookmarkModal do
   Compact modal dialog for naming and bookmarking the current SQL editor query (`Ctrl+B`).
   """
 
+  @behaviour Strata.UI.Modal
+
   defstruct title: "",
             sql: "",
             profile_id: nil,
@@ -33,7 +35,7 @@ defmodule Strata.UI.Components.SaveBookmarkModal do
   @spec handle_key(t(), term()) :: t() | {:save, t()} | {:cancel, t()}
   def handle_key(%__MODULE__{} = modal, :esc), do: {:cancel, modal}
 
-  def handle_key(%__MODULE__{} = modal, key) when key in [{:ctrl, "s"}, {:ctrl, "S"}] do
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "s"}) do
     submit_or_error(modal)
   end
 
@@ -56,12 +58,12 @@ defmodule Strata.UI.Components.SaveBookmarkModal do
   end
 
   def handle_key(%__MODULE__{focused_field: :cancel_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:cancel, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :save_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     submit_or_error(modal)
   end
 
@@ -93,6 +95,7 @@ defmodule Strata.UI.Components.SaveBookmarkModal do
   def handle_key(modal, _key), do: modal
 
   @doc "Renders structured map representation of `SaveBookmarkModal` for `Renderer.Modals`."
+  @impl Strata.UI.Modal
   @spec render(t(), map()) :: map()
   def render(%__MODULE__{} = modal, area) do
     sql_preview =
@@ -121,10 +124,10 @@ defmodule Strata.UI.Components.SaveBookmarkModal do
         },
         %{label: "SQL Preview", key: :sql_info, value: sql_preview, type: :info},
         %{label: "[ ★ Save Bookmark ]", key: :save_button, type: :button},
-        %{label: "[ Cancel (Esc) ]", key: :cancel_button, type: :button}
+        %{label: "[ Cancel (esc) ]", key: :cancel_button, type: :button}
       ],
       status: modal.status,
-      status_message: modal.status_message || "Name this SQL snippet for quick access via Ctrl+H"
+      status_message: modal.status_message || "Name this SQL snippet for quick access via ctrl+h"
     }
   end
 
@@ -142,5 +145,10 @@ defmodule Strata.UI.Components.SaveBookmarkModal do
     idx = Enum.find_index(@fields, &(&1 == current)) || 0
     cnt = length(@fields)
     Enum.at(@fields, rem(idx + delta + cnt, cnt))
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{status_message: status_message}, {_w, h}) do
+    Strata.UI.Modal.dynamic_dims(74, 12, 3, status_message, h)
   end
 end

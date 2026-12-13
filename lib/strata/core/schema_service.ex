@@ -42,6 +42,27 @@ defmodule Strata.Core.SchemaService do
     end
   end
 
+  @doc "Returns tables, columns, and FK edges for `profile`, using ETS cache when available."
+  @spec get_schema_graph(ConnectionProfile.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def get_schema_graph(%ConnectionProfile{} = profile, opts \\ []) do
+    refresh? = Keyword.get(opts, :refresh, false)
+
+    case if refresh?, do: :miss, else: DataStore.get_schema_graph_cache(profile.id, opts) do
+      {:ok, graph} ->
+        {:ok, graph}
+
+      :miss ->
+        case SchemaInspector.fetch_schema_graph(profile, opts) do
+          {:ok, graph} = ok ->
+            DataStore.put_schema_graph_cache(profile.id, graph, opts)
+            ok
+
+          err ->
+            err
+        end
+    end
+  end
+
   defp extract_tables_from_tree(%{children: [%{label: "(Offline" <> _ = lbl}]}) do
     {:error, lbl}
   end

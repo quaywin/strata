@@ -12,8 +12,9 @@ defmodule Strata.UI.Handlers.Tabs do
   def cycle_focus(%{focus: current, active_view: active_view} = app, direction \\ :next) do
     panes =
       cond do
+        active_view == :graph_view -> [:sidebar, :graph]
         active_view == :table_view -> [:sidebar, :datagrid]
-        app.ai_panel_open -> [:sidebar, :editor, :datagrid, :ai_panel]
+        app.ai.panel_open -> [:sidebar, :editor, :datagrid, :ai_panel]
         true -> @panes
       end
 
@@ -37,10 +38,10 @@ defmodule Strata.UI.Handlers.Tabs do
       %{} = table_tab ->
         app
         |> StateHelpers.hydrate_tab(table_tab)
-        |> then(fn s -> if s.focus == :editor, do: %{s | focus: :datagrid}, else: s end)
+        |> then(fn s -> if s.focus in [:editor, :graph], do: %{s | focus: :datagrid}, else: s end)
 
       nil ->
-        new_focus = if app.focus == :editor, do: :datagrid, else: app.focus
+        new_focus = if app.focus in [:editor, :graph], do: :datagrid, else: app.focus
         %{app | active_view: :table_view, focus: new_focus}
     end
   end
@@ -65,10 +66,13 @@ defmodule Strata.UI.Handlers.Tabs do
     end
   end
 
+  def switch_view(app, :graph_view),
+    do: Strata.UI.Handlers.SchemaGraph.open_schema_graph(app)
+
   def switch_view(app, _invalid_view), do: app
 
   @doc "Sets active focus pane if valid."
-  def set_focus(app, pane) when pane in [:sidebar, :editor, :datagrid, :ai_panel],
+  def set_focus(app, pane) when pane in [:sidebar, :editor, :datagrid, :ai_panel, :graph],
     do: %{app | focus: pane}
 
   def set_focus(app, _invalid_pane), do: app
@@ -134,7 +138,7 @@ defmodule Strata.UI.Handlers.Tabs do
 
     reopened =
       if ai_messages != [] do
-        %{reopened | ai_panel_open: true}
+        %{reopened | ai: %{reopened.ai | panel_open: true}}
         |> StateHelpers.sync_ai_panel_scroll_to_bottom()
       else
         reopened
@@ -214,11 +218,11 @@ defmodule Strata.UI.Handlers.Tabs do
                 datagrid_state: nil,
                 structure_restore_grid: nil,
                 active_filter: nil,
-                filter_bar_open: false,
-                filter_bar_focused: false,
-                filter_bar_transient: false,
-                filter_dropdown: nil,
-                inspector_open: false,
+                filter_bar: %Strata.UI.State.FilterBarState{
+                  ref: app.filter_bar.ref,
+                  history: app.filter_bar.history
+                },
+                inspector: %Strata.UI.State.InspectorState{},
                 focus: :sidebar
             }
             |> StateHelpers.save_workspace_sync()
@@ -230,9 +234,14 @@ defmodule Strata.UI.Handlers.Tabs do
             |> StateHelpers.hydrate_tab(next_tab)
             |> then(fn s ->
               cond do
-                next_tab.kind == :table and s.focus == :editor -> %{s | focus: :datagrid}
-                next_tab.kind == :query and s.focus == :datagrid -> %{s | focus: :editor}
-                true -> s
+                next_tab.kind == :table and s.focus in [:editor, :graph] ->
+                  %{s | focus: :datagrid}
+
+                next_tab.kind == :query and s.focus in [:datagrid, :graph] ->
+                  %{s | focus: :editor}
+
+                true ->
+                  s
               end
             end)
             |> StateHelpers.save_workspace_sync()
@@ -245,7 +254,9 @@ defmodule Strata.UI.Handlers.Tabs do
   end
 
   @doc "Switches active tab to `tab_id`."
-  def switch_tab(%{active_tab_id: tab_id} = app, tab_id), do: app
+  def switch_tab(%{active_tab_id: tab_id, active_view: view} = app, tab_id)
+      when view != :graph_view,
+      do: app
 
   def switch_tab(app, tab_id) do
     app = StateHelpers.persist_active_tab(app)
@@ -259,10 +270,10 @@ defmodule Strata.UI.Handlers.Tabs do
         |> StateHelpers.hydrate_tab(target)
         |> then(fn s ->
           cond do
-            Map.get(target, :kind, :query) == :table and s.focus == :editor ->
+            Map.get(target, :kind, :query) == :table and s.focus in [:editor, :graph] ->
               %{s | focus: :datagrid}
 
-            Map.get(target, :kind, :query) == :query and s.focus == :datagrid ->
+            Map.get(target, :kind, :query) == :query and s.focus in [:datagrid, :graph] ->
               %{s | focus: :editor}
 
             true ->
@@ -308,12 +319,12 @@ defmodule Strata.UI.Handlers.Tabs do
             Enum.find(restored, &(&1.id == saved_active_id)) || List.first(restored)
 
           restored_app =
-            %{app | tabs: restored, closed_tabs: closed, ai_panel_open: ai_open?}
+            %{app | tabs: restored, closed_tabs: closed, ai: %{app.ai | panel_open: ai_open?}}
             |> StateHelpers.hydrate_tab(target_tab)
 
           {restored_app, true}
         else
-          {%{app | closed_tabs: closed, ai_panel_open: ai_open?}, false}
+          {%{app | closed_tabs: closed, ai: %{app.ai | panel_open: ai_open?}}, false}
         end
 
       _ ->
@@ -386,14 +397,14 @@ defmodule Strata.UI.Handlers.Tabs do
         is_map(app.active_filter) ->
           app.active_filter
 
-        app.filter_bar_open and
-            (String.trim(app.filter_bar_text || "") != "" or
-               app.filter_bar_op in [:is_null, :is_not_null]) ->
+        app.filter_bar.open and
+            (String.trim(app.filter_bar.text || "") != "" or
+               app.filter_bar.op in [:is_null, :is_not_null]) ->
           %{
             mode: :builder,
-            column: app.filter_bar_col || "* All",
-            op: app.filter_bar_op || :contains,
-            value: app.filter_bar_text || ""
+            column: app.filter_bar.col || "* All",
+            op: app.filter_bar.op || :contains,
+            value: app.filter_bar.text || ""
           }
 
         true ->
@@ -476,5 +487,11 @@ defmodule Strata.UI.Handlers.Tabs do
   defp format_sql_literal(val) when is_integer(val) or is_float(val), do: to_string(val)
   defp format_sql_literal(true), do: "TRUE"
   defp format_sql_literal(false), do: "FALSE"
+
+  defp format_sql_literal(val) when is_binary(val) do
+    rendered = if String.valid?(val), do: val, else: Strata.Formatter.sanitize_cell(val)
+    "'" <> String.replace(rendered, "'", "''") <> "'"
+  end
+
   defp format_sql_literal(val), do: "'" <> String.replace(to_string(val), "'", "''") <> "'"
 end

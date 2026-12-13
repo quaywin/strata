@@ -4,6 +4,8 @@ defmodule Strata.UI.Components.QueryHistoryModal do
   filtering by SQL or title, toggling saved bookmarks, deleting entries, or opening into a tab.
   """
 
+  @behaviour Strata.UI.Modal
+
   defstruct filter: "",
             mode: :all,
             selected_index: 0,
@@ -103,14 +105,14 @@ defmodule Strata.UI.Components.QueryHistoryModal do
     end
   end
 
-  def handle_key(%__MODULE__{} = modal, key) when key in [{:ctrl, "s"}, {:ctrl, "S"}] do
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "s"}) do
     case Enum.at(visible_items(modal), modal.selected_index) do
       %{id: id} -> {:toggle_saved, id, modal}
       _ -> modal
     end
   end
 
-  def handle_key(%__MODULE__{} = modal, key) when key in [{:ctrl, "d"}, {:ctrl, "D"}] do
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "d"}) do
     case Enum.at(visible_items(modal), modal.selected_index) do
       %{id: id} -> {:delete, id, modal}
       _ -> modal
@@ -155,5 +157,38 @@ defmodule Strata.UI.Components.QueryHistoryModal do
     else
       []
     end
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{} = modal, _window_size) do
+    item_cnt = length(visible_items(modal))
+    {84, max(12, min(24, item_cnt + 4))}
+  end
+
+  @impl Strata.UI.Modal
+  def list_spec(%__MODULE__{mode: mode, filter: filter, selected_index: sel_idx} = modal) do
+    items = visible_items(modal)
+
+    labels =
+      if items == [] do
+        ["(No matching query history or saved queries)"]
+      else
+        Enum.map(items, & &1.label)
+      end
+
+    tab_tag = if mode == :saved, do: "Saved ★", else: "All History"
+
+    filter_part =
+      if String.trim(filter || "") != "",
+        do: " [Filter: #{filter}]",
+        else: ""
+
+    %{
+      title:
+        " 📜 Queries (#{tab_tag})#{filter_part} (tab mode · ctrl+s ★ · ctrl+d del · enter open · esc) ",
+      items: items,
+      labels: labels,
+      selected_index: sel_idx
+    }
   end
 end

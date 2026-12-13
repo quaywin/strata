@@ -6,75 +6,24 @@ defmodule Strata.UI.Handlers.Mouse do
   """
 
   alias Strata.UI.Components.{
-    ActionsModal,
     AIChatPanel,
     ConfirmModal,
     DataGrid,
-    FanoutPickerModal,
-    QueryHistoryModal,
-    SQLEditor,
-    SQLTabPickerModal
+    SQLEditor
   }
 
-  alias Strata.UI.Handlers.{AI, Input, Modals, MousePanes}
-  alias Strata.UI.{Renderer, Selection, StateHelpers}
+  alias Strata.UI.Handlers.{AI, Input, Modals, MousePanes, SchemaGraph}
+  alias Strata.UI.{Modal, Renderer, Selection, StateHelpers}
+  alias Strata.UI.State.SelectionState
 
   @doc "Handles mouse click and scroll wheel events."
-  def handle_mouse(%{modals: [%ActionsModal{} = am | rest]} = app, {:scroll, dir, _x, _y}) do
-    max_idx = max(0, length(am.items) - 1)
-
-    next =
-      if dir in [:up, :scroll_up],
-        do: max(0, am.selected_index - 1),
-        else: min(max_idx, am.selected_index + 1)
-
-    %{app | modals: [%{am | selected_index: next} | rest]}
-  end
-
-  def handle_mouse(
-        %{modals: [%SQLTabPickerModal{} = picker | rest]} = app,
-        {:scroll, dir, _x, _y}
-      ) do
-    items = SQLTabPickerModal.visible_items(picker)
-    max_idx = max(0, length(items) - 1)
-
-    next =
-      if dir in [:up, :scroll_up],
-        do: max(0, picker.selected_index - 1),
-        else: min(max_idx, picker.selected_index + 1)
-
-    %{app | modals: [%{picker | selected_index: next} | rest]}
-  end
-
-  def handle_mouse(%{modals: [%QueryHistoryModal{} = hist | rest]} = app, {:scroll, dir, _x, _y}) do
-    items = QueryHistoryModal.visible_items(hist)
-    max_idx = max(0, length(items) - 1)
-
-    next =
-      if dir in [:up, :scroll_up],
-        do: max(0, hist.selected_index - 1),
-        else: min(max_idx, hist.selected_index + 1)
-
-    %{app | modals: [%{hist | selected_index: next} | rest]}
-  end
-
-  def handle_mouse(
-        %{modals: [%FanoutPickerModal{} = fanout | rest]} = app,
-        {:scroll, dir, _x, _y}
-      ) do
-    max_idx = max(0, length(fanout.profiles) - 1)
-
-    next =
-      if dir in [:up, :scroll_up],
-        do: max(0, fanout.selected_index - 1),
-        else: min(max_idx, fanout.selected_index + 1)
-
-    %{app | modals: [%{fanout | selected_index: next} | rest]}
+  def handle_mouse(app, {:scroll, dir, x, y}) do
+    handle_mouse(app, {:scroll, dir, x, y, 1})
   end
 
   def handle_mouse(
         %{modals: [_ | _], modal_dropdown: %{} = dd, window_size: ws} = app,
-        {:scroll, dir, _x, _y}
+        {:scroll, dir, _x, _y, _count}
       ) do
     dd_data = Renderer.modal_dropdown_data(app, ws)
     items = (dd_data && dd_data.items) || []
@@ -121,25 +70,36 @@ defmodule Strata.UI.Handlers.Mouse do
     end
   end
 
-  def handle_mouse(%{modals: [_ | _]} = app, {:scroll, _dir, _x, _y}), do: app
+  def handle_mouse(%{modals: [top | rest]} = app, {:scroll, dir, _x, _y, _count}) do
+    case Modal.scroll_list(top, dir) do
+      {:ok, updated} -> %{app | modals: [updated | rest]}
+      :ignored -> app
+    end
+  end
 
   def handle_mouse(%{modals: [_ | _], window_size: ws} = app, {:click, x, y}) do
+    layout = Renderer.layout_for(app)
     modal_area = Renderer.modal_area_for(app, ws)
 
-    if StateHelpers.inside_area?(x, y, modal_area) do
-      Modals.handle_modal_click(app, x, y, modal_area, &Input.handle_key/2)
-    else
-      {popped, updated} = StateHelpers.pop_modal(app)
+    cond do
+      StateHelpers.inside_area?(x, y, modal_area) ->
+        Modals.handle_modal_click(app, x, y, modal_area, &Input.handle_key/2)
 
-      if is_struct(popped, ConfirmModal),
-        do: %{updated | pending_commit_action: nil},
-        else: updated
+      StateHelpers.inside_area?(x, y, layout.footer) ->
+        MousePanes.handle_footer_click(app, x, y, layout.footer)
+
+      true ->
+        {popped, updated} = StateHelpers.pop_modal(app)
+
+        if is_struct(popped, ConfirmModal),
+          do: %{updated | pending_commit_action: nil},
+          else: updated
     end
   end
 
   def handle_mouse(
-        %{filter_dropdown: kind, window_size: ws, active_view: active_view} = app,
-        {:scroll, dir, _x, _y}
+        %{filter_bar: %{dropdown: kind} = fb, window_size: ws, active_view: active_view} = app,
+        {:scroll, dir, _x, _y, _count}
       )
       when kind in [:column, :op, :sort] do
     layout = Renderer.layout(ws, active_view)
@@ -149,55 +109,52 @@ defmodule Strata.UI.Handlers.Mouse do
 
     cond do
       dir in [:up, :scroll_up] ->
-        %{app | filter_dropdown_idx: max(0, (app.filter_dropdown_idx || 0) - 1)}
+        StateHelpers.put_active_filter_bar(app, %{
+          fb
+          | dropdown_idx: max(0, (fb.dropdown_idx || 0) - 1)
+        })
 
       dir in [:down, :scroll_down] ->
-        %{app | filter_dropdown_idx: min(max_idx, (app.filter_dropdown_idx || 0) + 1)}
+        StateHelpers.put_active_filter_bar(app, %{
+          fb
+          | dropdown_idx: min(max_idx, (fb.dropdown_idx || 0) + 1)
+        })
 
       true ->
         app
     end
   end
 
-  def handle_mouse(%{active_view: active_view} = app, {:scroll, dir, x, y}) do
+  def handle_mouse(%{active_view: active_view} = app, {:scroll, dir, x, y, count}) do
     layout = Renderer.layout_for(app)
 
     cond do
       Map.get(layout, :ai_panel) != nil and StateHelpers.inside_area?(x, y, layout.ai_panel) ->
-        if dir in [:up, :scroll_up, :down, :scroll_down] do
-          {allow?, new_lock} = MousePanes.evaluate_scroll_lock(app.scroll_lock, :vertical)
-          app = %{app | scroll_lock: new_lock}
-
-          if allow? do
-            delta = if dir in [:up, :scroll_up], do: -3, else: 3
-            AI.scroll_ai_history(app, layout.ai_panel, delta)
-          else
-            app
-          end
-        else
-          app
-        end
+        MousePanes.scroll_vertical_pane(app, dir, count, fn locked_app, delta ->
+          AI.scroll_ai_history(locked_app, layout.ai_panel, delta)
+        end)
 
       StateHelpers.inside_area?(x, y, layout.sidebar) ->
         MousePanes.scroll_sidebar(app, layout.sidebar, dir)
 
-      layout.editor.height > 0 and StateHelpers.inside_area?(x, y, layout.editor) ->
-        if dir in [:up, :scroll_up, :down, :scroll_down] do
-          {allow?, new_lock} = MousePanes.evaluate_scroll_lock(app.scroll_lock, :vertical)
-          app = %{app | scroll_lock: new_lock}
+      Map.get(layout, :graph) != nil and StateHelpers.inside_area?(x, y, layout.graph) ->
+        SchemaGraph.scroll(app, layout.graph, dir)
 
-          if allow? do
-            delta = if dir in [:up, :scroll_up], do: -3, else: 3
-            SQLEditor.scroll_viewport(app, layout.editor, delta)
-          else
-            app
-          end
-        else
-          app
-        end
+      layout.editor.height > 0 and StateHelpers.inside_area?(x, y, layout.editor) ->
+        MousePanes.scroll_vertical_pane(app, dir, count, fn locked_app, delta ->
+          SQLEditor.scroll_viewport(locked_app, layout.editor, delta)
+        end)
 
       layout.datagrid.height > 0 and StateHelpers.inside_area?(x, y, layout.datagrid) ->
-        MousePanes.scroll_datagrid_or_inspector(app, layout.datagrid, active_view, dir, x, y)
+        MousePanes.scroll_datagrid_or_inspector(
+          app,
+          layout.datagrid,
+          active_view,
+          dir,
+          x,
+          y,
+          count
+        )
 
       true ->
         app
@@ -220,6 +177,9 @@ defmodule Strata.UI.Handlers.Mouse do
       Map.has_key?(layout, :tabs) and layout.tabs.height > 0 and
           StateHelpers.inside_area?(x, y, layout.tabs) ->
         MousePanes.handle_tab_bar_click(app, x, y, layout.tabs)
+
+      Map.get(layout, :graph) != nil and StateHelpers.inside_area?(x, y, layout.graph) ->
+        SchemaGraph.handle_click(app, x, y, layout.graph)
 
       layout.editor.height > 0 and StateHelpers.inside_area?(x, y, layout.editor) ->
         MousePanes.handle_editor_click(app, x, y, layout.editor)
@@ -258,8 +218,12 @@ defmodule Strata.UI.Handlers.Mouse do
   @doc "Returns true when mouse button is left or unspecified."
   def left_mouse_button?(button), do: button in ["left", :left, nil, ""]
 
-  @doc "Coalesces queued mouse scroll events in the mailbox."
-  def drain_scroll_events(last_event) do
+  @doc "Coalesces queued mouse scroll events in the mailbox while accumulating same-direction deltas."
+  def drain_scroll_events({:scroll, dir, col, row}) do
+    drain_scroll_events({:scroll, dir, col, row, 1})
+  end
+
+  def drain_scroll_events({:scroll, cur_dir, _col, _row, count} = last_event) do
     receive do
       %ExRatatui.Event.Mouse{x: col, y: row, kind: kind} = msg ->
         col = col || 0
@@ -275,7 +239,12 @@ defmodule Strata.UI.Handlers.Mouse do
               "scroll_right" -> :right
             end
 
-          drain_scroll_events({:scroll, dir, col, row})
+          if dir == cur_dir do
+            drain_scroll_events({:scroll, dir, col, row, count + 1})
+          else
+            send(self(), msg)
+            last_event
+          end
         else
           send(self(), msg)
           last_event
@@ -325,26 +294,31 @@ defmodule Strata.UI.Handlers.Mouse do
     grid_changed? or
       StateHelpers.active_tab_scroll_offset(old_state) !=
         StateHelpers.active_tab_scroll_offset(new_state) or
-      old_state.text_selection != new_state.text_selection or
+      old_state.selection.text_selection != new_state.selection.text_selection or
       old_state.focus != new_state.focus or
-      old_state.sidebar_scroll_offset != new_state.sidebar_scroll_offset or
-      old_state.selected_tree_node_id != new_state.selected_tree_node_id or
-      old_state.inspector_value_scroll != new_state.inspector_value_scroll or
-      old_state.inspector_summary_scroll != new_state.inspector_summary_scroll or
-      old_state.ai_history_scroll != new_state.ai_history_scroll or
-      old_state.filter_dropdown_idx != new_state.filter_dropdown_idx or
+      old_state.sidebar.scroll_offset != new_state.sidebar.scroll_offset or
+      old_state.sidebar.selected_id != new_state.sidebar.selected_id or
+      old_state.inspector.value_scroll != new_state.inspector.value_scroll or
+      old_state.inspector.summary_scroll != new_state.inspector.summary_scroll or
+      old_state.ai.history_scroll != new_state.ai.history_scroll or
+      old_state.filter_bar.dropdown_idx != new_state.filter_bar.dropdown_idx or
+      old_state.schema_graph != new_state.schema_graph or
       old_state.status_message != new_state.status_message or
       old_state.modals != new_state.modals
   end
 
   @doc "Updates drag text selection when dragging past `drag_anchor`."
   def handle_drag_select(
-        %{drag_anchor: {ax, ay} = anchor, text_selection: existing} = state,
+        %{
+          selection:
+            %SelectionState{drag_anchor: {ax, ay} = anchor, text_selection: existing} = sel
+        } =
+          state,
         {:drag, x, y}
       )
       when {x, y} != {ax, ay} or not is_nil(existing) do
     state =
-      if is_nil(state.selection_screen) and Map.get(state, :terminal, false) do
+      if is_nil(sel.screen) and Map.get(state, :terminal, false) do
         case ExRatatui.terminal_size() do
           {tw, th} when is_integer(tw) and is_integer(th) and tw > 0 and th > 0 ->
             %{state | window_size: {tw, th}}
@@ -356,14 +330,12 @@ defmodule Strata.UI.Handlers.Mouse do
         state
       end
 
-    screen = state.selection_screen || Selection.capture_screen(state)
-    bounds = state.selection_bounds || Selection.bounds_for_anchor(state, anchor)
+    screen = sel.screen || Selection.capture_screen(state)
+    bounds = sel.bounds || Selection.bounds_for_anchor(state, anchor)
 
     %{
       state
-      | selection_screen: screen,
-        selection_bounds: bounds,
-        text_selection: {anchor, {x, y}},
+      | selection: %{sel | screen: screen, bounds: bounds, text_selection: {anchor, {x, y}}},
         last_grid_click: nil
     }
   end
@@ -373,9 +345,11 @@ defmodule Strata.UI.Handlers.Mouse do
   @doc "Copies selected text on mouse release or falls through to click handling."
   def handle_drag_finish(
         %{
-          text_selection: {anchor, drag_end},
-          selection_screen: %{} = screen,
-          selection_bounds: %{} = bounds
+          selection: %SelectionState{
+            text_selection: {anchor, drag_end},
+            screen: %{} = screen,
+            bounds: %{} = bounds
+          }
         } = state,
         _x,
         _y
@@ -402,23 +376,16 @@ defmodule Strata.UI.Handlers.Mouse do
         state.status_message
       end
 
-    %{
-      state
-      | drag_anchor: nil,
-        text_selection: nil,
-        selection_screen: nil,
-        selection_bounds: nil,
-        status_message: status
-    }
+    %{state | selection: %SelectionState{}, status_message: status}
   end
 
-  def handle_drag_finish(%{drag_anchor: {_ax, _ay}} = state, x, y) do
-    %{state | drag_anchor: nil, text_selection: nil, selection_screen: nil, selection_bounds: nil}
+  def handle_drag_finish(%{selection: %SelectionState{drag_anchor: {_ax, _ay}}} = state, x, y) do
+    %{state | selection: %SelectionState{}}
     |> handle_mouse_live({:click, x, y})
   end
 
   def handle_drag_finish(state, _x, _y) do
-    %{state | drag_anchor: nil, text_selection: nil, selection_screen: nil, selection_bounds: nil}
+    %{state | selection: %SelectionState{}}
   end
 
   @doc "Determines mouse cursor shape (`:pointer`, `:text`, `:default`) for `{x, y}`."
@@ -444,7 +411,7 @@ defmodule Strata.UI.Handlers.Mouse do
 
       Map.get(layout, :ai_panel) != nil and StateHelpers.inside_area?(x, y, layout.ai_panel) ->
         %{input_area: inp_area} =
-          AIChatPanel.areas(layout.ai_panel, input_text: app.ai_input_text)
+          AIChatPanel.areas(layout.ai_panel, input_text: app.ai.input_text)
 
         if inp_area != nil and StateHelpers.inside_area?(x, y, inp_area),
           do: :text,

@@ -6,7 +6,8 @@ defmodule Strata.UI.Components.ConnectionModal do
   """
 
   alias Strata.ConnectionProfile
-  alias Strata.Core.{EnvResolver, SafeMode}
+  alias Strata.Core.SafeMode
+  alias Strata.UI.Components.ConnectionURI
 
   @drivers [:postgres, :mysql, :sqlite]
   @safety_modes [:unrestricted, :confirm_writes, :read_only]
@@ -48,6 +49,8 @@ defmodule Strata.UI.Components.ConnectionModal do
     :ssh_password,
     :ssh_identity_file
   ]
+
+  @behaviour Strata.UI.Modal
 
   defstruct [
     :id,
@@ -133,7 +136,7 @@ defmodule Strata.UI.Components.ConnectionModal do
           name: profile.name || "",
           driver: profile.driver || :postgres,
           host: profile.host || "localhost",
-          port: profile.port || default_port(profile.driver),
+          port: profile.port || Strata.Adapter.default_port(profile.driver),
           database: profile.database || "",
           username: profile.username || "",
           password: profile.password || "",
@@ -263,81 +266,13 @@ defmodule Strata.UI.Components.ConnectionModal do
   Parses a database URI (`postgres://...`, `mysql://...`) or SQLite file path into field attributes.
   Returns `{:ok, attrs}` or `:error`.
   """
-  def parse_uri(input) when is_binary(input) do
-    trimmed = String.trim(input)
-
-    cond do
-      String.starts_with?(trimmed, ["postgres://", "postgresql://", "mysql://"]) ->
-        uri = URI.parse(trimmed)
-        driver = if String.starts_with?(trimmed, "mysql://"), do: :mysql, else: :postgres
-        port = uri.port || default_port(driver)
-        host = if is_binary(uri.host) and uri.host != "", do: uri.host, else: "localhost"
-        db = uri.path |> to_string() |> String.trim_leading("/")
-
-        {user, pass} =
-          case uri.userinfo do
-            nil ->
-              {default_username(driver), ""}
-
-            info ->
-              case String.split(info, ":", parts: 2) do
-                [u, p] -> {URI.decode(u), URI.decode(p)}
-                [u] -> {URI.decode(u), ""}
-              end
-          end
-
-        query_map = if is_binary(uri.query), do: URI.decode_query(uri.query), else: %{}
-
-        ssl? =
-          Map.get(query_map, "sslmode") in ["require", "verify-ca", "verify-full"] or
-            Map.get(query_map, "ssl") == "true"
-
-        {:ok,
-         %{
-           driver: driver,
-           host: host,
-           port: port,
-           database: db,
-           username: user,
-           password: pass,
-           ssl: ssl?
-         }}
-
-      Regex.match?(~r/\.(db|sqlite|sqlite3)$/i, trimmed) or trimmed == ":memory:" ->
-        {:ok, %{driver: :sqlite, port: 0, database: trimmed}}
-
-      true ->
-        :error
-    end
-  end
-
-  def parse_uri(_), do: :error
+  defdelegate parse_uri(input), to: ConnectionURI
 
   @doc """
   Applies a parsed connection URI or SQLite file path onto the modal state if valid.
   """
-  def apply_uri(%__MODULE__{} = modal, input) when is_binary(input) do
-    case parse_uri(input) do
-      {:ok, attrs} ->
-        updated = struct(modal, attrs)
-
-        name =
-          if String.trim(updated.name || "") == "",
-            do:
-              Path.basename(updated.database || "")
-              |> then(&if(&1 == "", do: "New Connection", else: &1)),
-            else: updated.name
-
-        %{
-          updated
-          | name: name,
-            status_message: "⚡ Parsed #{String.upcase(to_string(updated.driver))} URI"
-        }
-
-      :error ->
-        modal
-    end
-  end
+  def apply_uri(%__MODULE__{} = modal, input) when is_binary(input),
+    do: ConnectionURI.apply_uri(modal, input)
 
   @doc """
   Handles key events for field navigation, dropdown cycling, toggle, and typing.
@@ -362,7 +297,7 @@ defmodule Strata.UI.Components.ConnectionModal do
 
   # Driver cycling with smart defaults
   def handle_key(%__MODULE__{focused_field: :driver} = modal, key)
-      when key in [:right, :space, :enter] do
+      when key in [:right, :space, " ", :enter] do
     cycle_driver(modal, 1)
   end
 
@@ -372,19 +307,19 @@ defmodule Strata.UI.Components.ConnectionModal do
 
   # SSL mode toggle
   def handle_key(%__MODULE__{focused_field: :ssl} = modal, key)
-      when key in [:space, :enter, :right, :left] do
+      when key in [:space, " ", :enter, :right, :left] do
     %{modal | ssl: not modal.ssl}
   end
 
   # Auto-connect on startup toggle
   def handle_key(%__MODULE__{focused_field: :auto_connect} = modal, key)
-      when key in [:space, :enter, :right, :left] do
+      when key in [:space, " ", :enter, :right, :left] do
     %{modal | auto_connect: not modal.auto_connect}
   end
 
   # Safe mode cycling: Unrestricted -> Confirm Writes -> Read-Only
   def handle_key(%__MODULE__{focused_field: :safety_mode} = modal, key)
-      when key in [:right, :left, :space, :enter] do
+      when key in [:right, :left, :space, " ", :enter] do
     current = SafeMode.normalize_mode(modal.safety_mode)
     idx = Enum.find_index(@safety_modes, &(&1 == current)) || 0
     delta = if key == :left, do: -1, else: 1
@@ -394,9 +329,9 @@ defmodule Strata.UI.Components.ConnectionModal do
 
   # SSH tunnel cycling: (None) -> Manual -> ~/.ssh/config profiles
   def handle_key(%__MODULE__{focused_field: :ssh_profile_id} = modal, key)
-      when key in [:right, :left, :space, :enter] do
+      when key in [:right, :left, :space, " ", :enter] do
     options = modal |> dropdown_options(:ssh_profile_id) |> Enum.map(& &1.value)
-    current = current_ssh_option(modal)
+    current = ConnectionURI.current_ssh_option(modal)
 
     idx = Enum.find_index(options, &(&1 == current)) || 0
     delta = if key == :left, do: -1, else: 1
@@ -405,7 +340,7 @@ defmodule Strata.UI.Components.ConnectionModal do
   end
 
   # Global save shortcut inside modal
-  def handle_key(%__MODULE__{} = modal, key) when key in [{:ctrl, "s"}, {:ctrl, "S"}] do
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "s"}) do
     {:save, modal}
   end
 
@@ -427,17 +362,17 @@ defmodule Strata.UI.Components.ConnectionModal do
 
   # Buttons handling
   def handle_key(%__MODULE__{focused_field: :test_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     test_connection(modal)
   end
 
   def handle_key(%__MODULE__{focused_field: :save_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:save, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :cancel_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:cancel, modal}
   end
 
@@ -489,77 +424,16 @@ defmodule Strata.UI.Components.ConnectionModal do
     old_driver = modal.driver
     idx = Enum.find_index(@drivers, &(&1 == old_driver)) || 0
     next_driver = Enum.at(@drivers, rem(idx + delta + length(@drivers), length(@drivers)))
-    apply_driver(modal, next_driver)
-  end
-
-  defp apply_driver(modal, next_driver) do
-    old_driver = modal.driver
-
-    new_db =
-      if modal.database in [default_database(old_driver), ""] do
-        default_database(next_driver)
-      else
-        modal.database
-      end
-
-    new_user =
-      if modal.username in [default_username(old_driver), ""] do
-        default_username(next_driver)
-      else
-        modal.username
-      end
-
-    %{
-      modal
-      | driver: next_driver,
-        port: default_port(next_driver),
-        database: new_db,
-        username: new_user
-    }
+    ConnectionURI.apply_driver(modal, next_driver)
   end
 
   @doc """
   Returns dropdown options `[%{value, label, selected?}]` for a `:select` field.
   """
+  @impl Strata.UI.Modal
   @spec dropdown_options(t(), atom()) :: [map()]
-  def dropdown_options(%__MODULE__{} = modal, :driver) do
-    Enum.map(@drivers, fn drv ->
-      %{value: drv, label: Atom.to_string(drv), selected?: drv == modal.driver}
-    end)
-  end
-
-  def dropdown_options(%__MODULE__{} = modal, :safety_mode) do
-    current = SafeMode.normalize_mode(modal.safety_mode)
-
-    Enum.map(@safety_modes, fn mode ->
-      %{value: mode, label: SafeMode.label(mode), selected?: mode == current}
-    end)
-  end
-
-  def dropdown_options(%__MODULE__{} = modal, :ssh_profile_id) do
-    current = current_ssh_option(modal)
-    profiles = list_ssh_profiles()
-
-    none_opt = %{value: :none, label: "(None)", selected?: current == :none}
-
-    profile_opts =
-      Enum.map(profiles, fn profile ->
-        value = {:profile, profile.id}
-
-        %{
-          value: value,
-          label: format_ssh_profile_label(profile, profile.id),
-          selected?: current == value
-        }
-      end)
-
-    manual_opt = %{
-      value: :manual,
-      label: "Manual (Enter SSH below)",
-      selected?: current == :manual
-    }
-
-    [none_opt, manual_opt | profile_opts]
+  def dropdown_options(%__MODULE__{} = modal, field) do
+    ConnectionURI.dropdown_options(modal, field, @drivers, @safety_modes)
   end
 
   def dropdown_options(_modal, _field), do: []
@@ -567,10 +441,11 @@ defmodule Strata.UI.Components.ConnectionModal do
   @doc """
   Applies a chosen dropdown value to a `:select` field.
   """
+  @impl Strata.UI.Modal
   @spec apply_dropdown_selection(t(), atom(), term()) :: t()
   def apply_dropdown_selection(%__MODULE__{} = modal, :driver, driver)
       when driver in @drivers do
-    apply_driver(modal, driver)
+    ConnectionURI.apply_driver(modal, driver)
   end
 
   def apply_dropdown_selection(%__MODULE__{} = modal, :safety_mode, mode) do
@@ -583,14 +458,6 @@ defmodule Strata.UI.Components.ConnectionModal do
 
   def apply_dropdown_selection(modal, _field, _value), do: modal
 
-  defp current_ssh_option(%__MODULE__{} = modal) do
-    case modal.ssh_mode do
-      :manual -> :manual
-      :profile when is_binary(modal.ssh_profile_id) -> {:profile, modal.ssh_profile_id}
-      _ -> :none
-    end
-  end
-
   defp apply_ssh_selection(modal, :none), do: %{modal | ssh_mode: :none, ssh_profile_id: nil}
 
   defp apply_ssh_selection(modal, {:profile, id}) when is_binary(id),
@@ -598,30 +465,6 @@ defmodule Strata.UI.Components.ConnectionModal do
 
   defp apply_ssh_selection(modal, :manual), do: %{modal | ssh_mode: :manual, ssh_profile_id: nil}
   defp apply_ssh_selection(modal, _other), do: modal
-
-  defp list_ssh_profiles do
-    try do
-      Strata.SSHProfileStore.list_profiles()
-    catch
-      _, _ -> []
-    end
-  end
-
-  defp format_ssh_profile_label(
-         %{name: sname, username: suser, host: shost},
-         _fallback_id
-       )
-       when is_binary(sname) and sname != "" and is_binary(shost) and shost != "" do
-    user_part = if is_binary(suser) and suser != "", do: "#{suser}@", else: ""
-    "#{sname} (#{user_part}#{shost})"
-  end
-
-  defp format_ssh_profile_label(%{name: sname}, fallback_id)
-       when is_binary(sname) and sname != "" do
-    "#{sname} (#{fallback_id})"
-  end
-
-  defp format_ssh_profile_label(_profile, fallback_id), do: to_string(fallback_id || "")
 
   @doc """
   Executes connection test using supplied or default Strata.ConnectionWorker.test_connection/1.
@@ -653,141 +496,9 @@ defmodule Strata.UI.Components.ConnectionModal do
   @doc """
   Renders structured map representation of the modal for TUI rendering.
   """
+  @impl Strata.UI.Modal
   def render(%__MODULE__{} = modal, area) do
-    ssh_display =
-      case modal.ssh_mode do
-        :manual ->
-          "Manual (Enter SSH below)"
-
-        :profile when is_binary(modal.ssh_profile_id) and modal.ssh_profile_id != "" ->
-          modal.ssh_profile_id
-          |> Strata.SSHProfileStore.get_profile()
-          |> format_ssh_profile_label(modal.ssh_profile_id)
-
-        _ ->
-          "(None)"
-      end
-
-    all_field_defs = %{
-      name: %{
-        label: "Name",
-        key: :name,
-        value: if(modal.name == "", do: "(Type Name or Paste URI...)", else: modal.name),
-        type: :text
-      },
-      driver: %{
-        label: "Driver",
-        key: :driver,
-        value: Atom.to_string(modal.driver),
-        type: :select,
-        options: Enum.map(@drivers, &Atom.to_string/1)
-      },
-      host: %{label: "Host", key: :host, value: modal.host, type: :text},
-      port: %{label: "Port", key: :port, value: Integer.to_string(modal.port), type: :text},
-      database: %{
-        label: if(modal.driver == :sqlite, do: "DB File Path", else: "Database"),
-        key: :database,
-        value: modal.database,
-        type: :text
-      },
-      username: %{label: "Username", key: :username, value: modal.username, type: :text},
-      password: %{
-        label: "Password",
-        key: :password,
-        value: String.duplicate("*", String.length(modal.password)),
-        type: :password
-      },
-      ssl: %{
-        label: "SSL Mode",
-        key: :ssl,
-        value: if(modal.ssl, do: "Enabled", else: "Disabled"),
-        type: :toggle
-      },
-      auto_connect: %{
-        label: "Auto-Connect",
-        key: :auto_connect,
-        value: if(modal.auto_connect, do: "Enabled (On Startup)", else: "Disabled (Manual)"),
-        type: :toggle
-      },
-      safety_mode: %{
-        label: "Safe Mode",
-        key: :safety_mode,
-        value: SafeMode.label(modal.safety_mode),
-        type: :select,
-        options: Enum.map(@safety_modes, &SafeMode.label/1)
-      },
-      ssh_profile_id: %{
-        label: "SSH Tunnel",
-        key: :ssh_profile_id,
-        value: ssh_display,
-        type: :select
-      },
-      ssh_host: %{label: "SSH Host", key: :ssh_host, value: modal.ssh_host, type: :text},
-      ssh_port: %{
-        label: "SSH Port",
-        key: :ssh_port,
-        value: Integer.to_string(modal.ssh_port || 22),
-        type: :text
-      },
-      ssh_username: %{
-        label: "SSH User",
-        key: :ssh_username,
-        value: modal.ssh_username,
-        type: :text
-      },
-      ssh_password: %{
-        label: "SSH Password",
-        key: :ssh_password,
-        value: String.duplicate("*", String.length(modal.ssh_password || "")),
-        type: :password
-      },
-      ssh_identity_file: %{
-        label: "SSH Key Path",
-        key: :ssh_identity_file,
-        value:
-          if(modal.ssh_identity_file == "",
-            do: "(Optional, e.g. ~/.ssh/id_ed25519)",
-            else: modal.ssh_identity_file
-          ),
-        type: :text
-      },
-      test_button: %{label: "[⚡ Test Connection]", key: :test_button, type: :button},
-      save_button: %{label: "[ Save (Ctrl+S) ]", key: :save_button, type: :button},
-      cancel_button: %{label: "[ Cancel (Esc) ]", key: :cancel_button, type: :button}
-    }
-
-    fields = Enum.map(visible_fields(modal), &Map.fetch!(all_field_defs, &1))
-
-    has_env_vars? =
-      Enum.any?(
-        [
-          modal.host,
-          modal.database,
-          modal.username,
-          modal.password,
-          modal.ssh_host,
-          modal.ssh_username,
-          modal.ssh_password,
-          modal.ssh_identity_file
-        ],
-        &EnvResolver.has_env_placeholder?/1
-      )
-
-    status_message =
-      modal.status_message ||
-        if(has_env_vars?,
-          do: "🌿 Env placeholders (${VAR}) detected — resolved dynamically at connect time",
-          else: nil
-        )
-
-    %{
-      title: "CONNECTION PROFILE (" <> String.upcase(Atom.to_string(modal.driver)) <> ")",
-      area: area,
-      focused_field: modal.focused_field,
-      fields: fields,
-      status: modal.status,
-      status_message: status_message
-    }
+    ConnectionURI.render_spec(modal, area, visible_fields(modal), @drivers, @safety_modes)
   end
 
   defp get_next_field(modal_or_driver, current, delta) do
@@ -797,14 +508,22 @@ defmodule Strata.UI.Components.ConnectionModal do
     Enum.at(fields, rem(idx + delta + cnt, cnt))
   end
 
-  defp default_port(driver) do
-    Strata.Adapter.default_port(driver)
+  @impl Strata.UI.Modal
+  def modal_dims(
+        %__MODULE__{ssh_mode: ssh_mode, driver: driver, status_message: msg} = modal,
+        {_w, h}
+      ) do
+    input_count =
+      Enum.count(
+        visible_fields(modal),
+        &(&1 not in [:test_button, :save_button, :cancel_button])
+      )
+
+    base_h =
+      if ssh_mode == :manual and driver != :sqlite,
+        do: max(22, input_count + 4),
+        else: 22
+
+    Strata.UI.Modal.dynamic_dims(72, base_h, input_count, msg, h)
   end
-
-  defp default_database(:postgres), do: "postgres"
-  defp default_database(_), do: ""
-
-  defp default_username(:postgres), do: "postgres"
-  defp default_username(:mysql), do: "root"
-  defp default_username(_), do: ""
 end

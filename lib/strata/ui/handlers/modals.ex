@@ -54,13 +54,13 @@ defmodule Strata.UI.Handlers.Modals do
       :esc ->
         %{app | modal_dropdown: nil}
 
-      k when k == :enter or (k == :space and dd.search == "") ->
+      k when k == :enter or (k in [:space, " "] and dd.search == "") ->
         case Enum.at(items, cur_idx) do
           %{value: val} -> apply_modal_dropdown_choice(app, top, rest, dd.field, val)
           nil -> %{app | modal_dropdown: nil}
         end
 
-      :space ->
+      k when k in [:space, " "] ->
         %{app | modal_dropdown: %{dd | search: dd.search <> " ", index: 0}}
 
       k when k in [:down, :tab] ->
@@ -92,11 +92,23 @@ defmodule Strata.UI.Handlers.Modals do
   end
 
   @doc "Dispatches keys to the top modal (opening dropdown if focused on a `:select` field)."
-  def handle_top_modal_key(app, top, rest, key) do
-    if key in [:enter, :space] and select_field_focused?(app, top) do
-      open_modal_dropdown(app, top, top.focused_field)
-    else
-      handle_modal_key_dispatch(app, top, rest, key)
+  def handle_top_modal_key(app, top, rest, key, opts \\ []) do
+    async? = Keyword.get(opts, :async, false)
+
+    cond do
+      async? and match?(%ConnectionModal{focused_field: :test_button}, top) and
+          key in [:enter, :space, " "] ->
+        ModalActions.test_connection_async(app)
+
+      async? and match?(%AISettingsModal{focused_field: :test_button}, top) and
+          key in [:enter, :space, " "] ->
+        ModalActions.test_ai_cli_async(app)
+
+      key in [:enter, :space, " "] and select_field_focused?(app, top) ->
+        open_modal_dropdown(app, top, top.focused_field)
+
+      true ->
+        handle_modal_key_dispatch(app, top, rest, key)
     end
   end
 
@@ -105,78 +117,10 @@ defmodule Strata.UI.Handlers.Modals do
     rel_y = y - modal_area.y - 1
 
     cond do
-      match?(%SQLTabPickerModal{}, top) and rel_y >= 0 ->
-        inner_h = max(1, modal_area.height - 2)
-        items = SQLTabPickerModal.visible_items(top)
+      rel_y >= 0 and match?(%{items: _}, Strata.UI.Modal.list_spec(top)) ->
+        handle_list_modal_click(app, top, rest, rel_y, modal_area, key_dispatch_fn)
 
-        scroll_top =
-          if length(items) > inner_h, do: max(0, top.selected_index - inner_h + 1), else: 0
-
-        case Enum.at(items, scroll_top + rel_y) do
-          %{kind: :new_blank} ->
-            {_popped, app} = StateHelpers.pop_modal(app)
-            Tabs.open_tab(app)
-
-          %{kind: :closed_tab, tab: closed_tab} ->
-            {_popped, app} = StateHelpers.pop_modal(app)
-            Tabs.reopen_closed_tab(app, closed_tab)
-
-          nil ->
-            app
-        end
-
-      match?(%QueryHistoryModal{}, top) and rel_y >= 0 ->
-        inner_h = max(1, modal_area.height - 2)
-        items = QueryHistoryModal.visible_items(top)
-
-        scroll_top =
-          if length(items) > inner_h, do: max(0, top.selected_index - inner_h + 1), else: 0
-
-        case Enum.at(items, scroll_top + rel_y) do
-          %{entry: entry} ->
-            {_popped, app} = StateHelpers.pop_modal(app)
-            ModalActions.open_history_entry(app, entry)
-
-          nil ->
-            app
-        end
-
-      match?(%FanoutPickerModal{}, top) and rel_y >= 0 ->
-        inner_h = max(1, modal_area.height - 2)
-        items = FanoutPickerModal.visible_items(top)
-
-        scroll_top =
-          if length(items) > inner_h, do: max(0, top.selected_index - inner_h + 1), else: 0
-
-        case Enum.at(items, scroll_top + rel_y) do
-          %{id: _id} ->
-            idx = scroll_top + rel_y
-            toggled = FanoutPickerModal.handle_key(%{top | selected_index: idx}, :space)
-            %{app | modals: [toggled | rest]}
-
-          nil ->
-            app
-        end
-
-      match?(%ActionsModal{}, top) and rel_y >= 0 ->
-        inner_h = max(1, modal_area.height - 2)
-
-        scroll_top =
-          if length(top.items) > inner_h, do: max(0, top.selected_index - inner_h + 1), else: 0
-
-        case Enum.at(top.items, scroll_top + rel_y) do
-          %{id: action_id} ->
-            {_popped, app} = StateHelpers.pop_modal(app)
-            execute_actions_modal_item(app, action_id, key_dispatch_fn)
-
-          nil ->
-            app
-        end
-
-      (match?(%ConnectionModal{}, top) or
-         match?(%AISettingsModal{}, top) or match?(%UpdateModal{}, top) or
-         match?(%ExportModal{}, top) or match?(%ConfirmModal{}, top) or
-         match?(%SaveBookmarkModal{}, top)) and rel_y >= 0 ->
+      rel_y >= 0 and Strata.UI.Modal.form_modal?(top) ->
         handle_form_modal_click(app, top, rest, x, rel_y, modal_area, key_dispatch_fn)
 
       match?(%{type: :confirm_delete_connection}, top) and rel_y == 5 ->
@@ -194,6 +138,40 @@ defmodule Strata.UI.Handlers.Modals do
     end
   end
 
+  defp handle_list_modal_click(app, top, rest, rel_y, modal_area, key_dispatch_fn) do
+    %{items: items, selected_index: sel_idx} = Strata.UI.Modal.list_spec(top)
+    idx = Strata.UI.Modal.clicked_list_index(sel_idx, rel_y, modal_area)
+    item = if is_integer(idx), do: Enum.at(items, idx), else: nil
+
+    case {top, item} do
+      {_, nil} ->
+        app
+
+      {%SQLTabPickerModal{}, %{kind: :new_blank}} ->
+        {_popped, app} = StateHelpers.pop_modal(app)
+        Tabs.open_tab(app)
+
+      {%SQLTabPickerModal{}, %{kind: :closed_tab, tab: closed_tab}} ->
+        {_popped, app} = StateHelpers.pop_modal(app)
+        Tabs.reopen_closed_tab(app, closed_tab)
+
+      {%QueryHistoryModal{}, %{entry: entry}} ->
+        {_popped, app} = StateHelpers.pop_modal(app)
+        ModalActions.open_history_entry(app, entry)
+
+      {%FanoutPickerModal{}, %{id: _id}} ->
+        toggled = FanoutPickerModal.handle_key(%{top | selected_index: idx}, :space)
+        %{app | modals: [toggled | rest]}
+
+      {%ActionsModal{}, %{id: action_id}} ->
+        {_popped, app} = StateHelpers.pop_modal(app)
+        execute_actions_modal_item(app, action_id, key_dispatch_fn)
+
+      _ ->
+        app
+    end
+  end
+
   @doc "Applies a dropdown choice to a struct modal."
   def apply_modal_dropdown_choice(app, top, rest, field, value) when is_struct(top) do
     mod = top.__struct__
@@ -206,6 +184,10 @@ defmodule Strata.UI.Handlers.Modals do
       end
 
     %{app | modals: [updated_top | rest], modal_dropdown: nil}
+  end
+
+  defp handle_modal_key_dispatch(app, %{type: :confirm_delete_connection} = top, rest, :esc) do
+    dispatch_by_modal_type(app, top, rest, :esc)
   end
 
   defp handle_modal_key_dispatch(app, top, rest, key) do
@@ -345,11 +327,11 @@ defmodule Strata.UI.Handlers.Modals do
 
         updated_nodes =
           SidebarHandler.reconcile_sidebar_profiles(
-            app.sidebar_nodes,
+            app.sidebar.nodes,
             StateHelpers.safe_list_profiles()
           )
 
-        app = %{app | sidebar_nodes: updated_nodes, selected_tree_node_id: profile.id}
+        app = %{app | sidebar: %{app.sidebar | nodes: updated_nodes, selected_id: profile.id}}
 
         if is_new? or was_connected? or Map.get(profile, :auto_connect, false) == true do
           SidebarHandler.refresh_connection_schema_async(app, profile)
@@ -456,11 +438,11 @@ defmodule Strata.UI.Handlers.Modals do
 
   defp dispatch_by_modal_type(app, %{type: :confirm_delete_connection} = top, _rest, key) do
     case key do
-      k when k in ["y", "Y", :enter] ->
+      k when k in ["y", :enter] ->
         {_popped, app} = StateHelpers.pop_modal(app)
         Sidebar.delete_connection_by_id(app, top.profile_id)
 
-      k when k in ["n", "N", :esc] ->
+      k when k in ["n", :esc] ->
         {_popped, app} = StateHelpers.pop_modal(app)
         %{app | status_message: "Cancelled connection delete"}
 
@@ -485,7 +467,7 @@ defmodule Strata.UI.Handlers.Modals do
   end
 
   defp dispatch_by_modal_type(app, _top, _rest, key) do
-    if key in [:enter, :space] do
+    if key in [:enter, :space, " "] do
       {_popped, app} = StateHelpers.pop_modal(app)
       app
     else
@@ -541,7 +523,7 @@ defmodule Strata.UI.Handlers.Modals do
         if app.inline_input_ref do
           Grid.handle_inline_edit_key(app, :enter, &Strata.UI.Handlers.Input.paste_text/2)
         else
-          %{app | datagrid_state: %{app.datagrid_state | editing_cell: nil}}
+          StateHelpers.put_active_grid(app, %{app.datagrid_state | editing_cell: nil})
         end
       else
         app

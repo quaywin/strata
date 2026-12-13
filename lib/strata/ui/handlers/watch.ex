@@ -77,7 +77,7 @@ defmodule Strata.UI.Handlers.Watch do
         end)
         |> Map.put(
           :status_message,
-          "👁️ Watch Mode active (#{listen_note} · cap #{watch_limit} rows · W to stop)"
+          "👁️ Watch Mode active (#{listen_note} · cap #{watch_limit} rows · w to stop)"
         )
 
       tab.kind == :query and
@@ -104,7 +104,7 @@ defmodule Strata.UI.Handlers.Watch do
             end)
             |> Map.put(
               :status_message,
-              "👁️ Watch Mode active (Poll #{div(interval_ms, 1000)}s · cap #{watch_limit} rows · W to stop)"
+              "👁️ Watch Mode active (Poll #{div(interval_ms, 1000)}s · cap #{watch_limit} rows · w to stop)"
             )
 
           {:error, {:safe_mode_blocked, msg}} ->

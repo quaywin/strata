@@ -488,7 +488,7 @@ defmodule Strata.UI.AppTest do
         App.new(
           active_view: :table_view,
           selected_table: "users",
-          selected_tree_node_id: "#{prof.id}_table_users",
+          sidebar: %Strata.UI.State.SidebarState{selected_id: "#{prof.id}_table_users"},
           datagrid_state: grid
         )
 
@@ -615,7 +615,14 @@ defmodule Strata.UI.AppTest do
         }
       ]
 
-      app = App.new(sidebar_nodes: nodes, selected_tree_node_id: "#{prof.id}_main_tbl_accounts")
+      app =
+        App.new(
+          sidebar: %Strata.UI.State.SidebarState{
+            nodes: nodes,
+            selected_id: "#{prof.id}_main_tbl_accounts"
+          }
+        )
+
       loading_app = App.load_table_async(app, "accounts")
 
       assert loading_app.focus == :datagrid
@@ -714,8 +721,20 @@ defmodule Strata.UI.AppTest do
 
       nav_app = App.new(focus: :sidebar)
 
-      assert {:stop, ^nav_app} =
-               App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: []}, nav_app)
+      # First 'q' arms quit rather than exiting immediately; second 'q' stops; Ctrl+Q stops immediately
+      {:noreply, armed_app} =
+        App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: []}, nav_app)
+
+      assert armed_app.quit_armed? == true
+      assert armed_app.status_message =~ "Press [q] again"
+
+      assert {:stop, stopped_q2} =
+               App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: []}, armed_app)
+
+      assert stopped_q2.quit_armed? == false
+
+      assert {:stop, _stopped_ctrl_q} =
+               App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: ["ctrl"]}, nav_app)
     end
 
     test "opens Right Inspector only on double-click within threshold and supports editor click cursor" do
@@ -727,18 +746,18 @@ defmodule Strata.UI.AppTest do
       clicked1 = App.handle_mouse(app, {:click, 33, dg.y + 2})
       assert clicked1.datagrid_state.selected_cell == {0, 0}
       assert clicked1.modals == []
-      assert clicked1.inspector_open == false
+      assert clicked1.inspector.open == false
 
       # Immediate second click opens Right Inspector Drawer
       clicked2 = App.handle_mouse(clicked1, {:click, 33, dg.y + 2})
       assert clicked2.modals == []
-      assert clicked2.inspector_open == true
+      assert clicked2.inspector.open == true
 
       # Stale timestamp (> 500ms ago) on same cell does not open inspector
       stale = %{clicked1 | last_grid_click: {{0, 0}, System.monotonic_time(:millisecond) - 1000}}
       clicked_stale = App.handle_mouse(stale, {:click, 33, dg.y + 2})
       assert clicked_stale.modals == []
-      assert clicked_stale.inspector_open == false
+      assert clicked_stale.inspector.open == false
 
       # Clicking inside SQL Editor places cursor on clicked row/col
       query_app =
@@ -818,8 +837,10 @@ defmodule Strata.UI.AppTest do
           active_view: :table_view,
           selected_table: "items",
           selected_schema: "main",
-          sidebar_nodes: nodes,
-          selected_tree_node_id: "#{prof.id}_main_tbl_items",
+          sidebar: %Strata.UI.State.SidebarState{
+            nodes: nodes,
+            selected_id: "#{prof.id}_main_tbl_items"
+          },
           datagrid_state: grid,
           window_size: {120, 40}
         )
@@ -856,8 +877,8 @@ defmodule Strata.UI.AppTest do
                  "SELECT id, label FROM items ORDER BY id"
                )
 
-      # Toggle Data <-> Structure view and inspect schema columns synchronously on cache miss/receive
-      toggled = App.handle_key(app, :f3)
+      # Toggle Data <-> Structure view with 's' and inspect schema columns synchronously on cache miss/receive
+      toggled = App.handle_key(app, "s")
       assert toggled.datagrid_state.view_mode == :structure
       assert_receive {:structure_view_loaded, req_id, pid, schema, "items", res}, 2_000
 
@@ -895,7 +916,7 @@ defmodule Strata.UI.AppTest do
 
       blocked_sort = App.sort_active_table_by_col(dirty_app, 0)
       assert blocked_sort.datagrid_state.sort_by == nil
-      assert blocked_sort.status_message =~ "Commit (Ctrl+S) or Revert (Ctrl+Z)"
+      assert blocked_sort.status_message =~ "Commit (ctrl+s) or Revert (ctrl+z)"
 
       # Clicking grid while inline edit is open cancels editing_cell cleanly
       active_edit = App.start_inline_edit(offline_app)
@@ -935,7 +956,7 @@ defmodule Strata.UI.AppTest do
       {:noreply, pasted_filter_app} =
         App.handle_event(%ExRatatui.Event.Paste{content: "Alice\n"}, filter_app)
 
-      assert pasted_filter_app.filter_bar_text == "Alice"
+      assert pasted_filter_app.filter_bar.text == "Alice"
 
       # 2. Bracketed Event.Paste into ConnectionModal
       conn_app =
@@ -986,13 +1007,13 @@ defmodule Strata.UI.AppTest do
              }
 
       reopened_app = App.open_filter_bar(applied_app)
-      assert reopened_app.filter_bar_col == "name"
-      assert reopened_app.filter_bar_text == "Alice"
+      assert reopened_app.filter_bar.col == "name"
+      assert reopened_app.filter_bar.text == "Alice"
 
       # Clearing filter with Ctrl+L resets active_filter
       cleared_app = App.handle_key(reopened_app, {:ctrl, "l"})
       assert cleared_app.active_filter == nil
-      assert cleared_app.filter_bar_open == false
+      assert cleared_app.filter_bar.open == false
     end
 
     test "supports Visual Smart Filter Bar (* All, Col/Op/Val, Shift+F 1-click, SQL toggle) and Right Inspector Drawer" do
@@ -1015,20 +1036,20 @@ defmodule Strata.UI.AppTest do
 
       # Pressing '/' opens Quick Search across '* All' columns
       quick_open = App.handle_key(app, "/")
-      assert quick_open.filter_bar_open == true
-      assert quick_open.filter_bar_focused == true
-      assert quick_open.filter_bar_col == "* All"
-      assert quick_open.filter_bar_op == :contains
+      assert quick_open.filter_bar.open == true
+      assert quick_open.filter_bar.focused == true
+      assert quick_open.filter_bar.col == "* All"
+      assert quick_open.filter_bar.op == :contains
       assert Strata.UI.KeyRegistry.determine_context(quick_open) == :filter_bar
 
       # Paste keyword without SQL syntax and Enter applies filter & returns focus to grid
       {:noreply, pasted_bar} =
         App.handle_event(%ExRatatui.Event.Paste{content: "Alice\n"}, quick_open)
 
-      assert pasted_bar.filter_bar_text == "Alice"
+      assert pasted_bar.filter_bar.text == "Alice"
 
       applied_bar = App.handle_key(pasted_bar, :enter)
-      assert applied_bar.filter_bar_focused == false
+      assert applied_bar.filter_bar.focused == false
 
       assert applied_bar.active_filter == %{
                mode: :builder,
@@ -1041,32 +1062,32 @@ defmodule Strata.UI.AppTest do
       # Ctrl+L clears active filter and closes bar
       cleared_bar = App.handle_key(applied_bar, {:ctrl, "l"})
       assert cleared_bar.active_filter == nil
-      assert cleared_bar.filter_bar_open == false
+      assert cleared_bar.filter_bar.open == false
 
       # Pressing 'f' in Select mode pre-selects current column; Tab/Right/Ctrl+R and Visual Dropdown work
       col_open = App.handle_key(app, "f")
-      assert col_open.filter_bar_col == "name"
-      assert col_open.filter_bar_focus_part == :value
+      assert col_open.filter_bar.col == "name"
+      assert col_open.filter_bar.focus_part == :value
 
       on_col = col_open |> App.handle_key(:shift_tab) |> App.handle_key(:shift_tab)
-      assert on_col.filter_bar_focus_part == :column
+      assert on_col.filter_bar.focus_part == :column
       cycled_col = App.handle_key(on_col, :right)
-      assert cycled_col.filter_bar_col == "meta"
+      assert cycled_col.filter_bar.col == "meta"
 
       # Pressing Down/Enter on :column opens visual searchable Column Dropdown
       col_dd = App.handle_key(cycled_col, :down)
-      assert col_dd.filter_dropdown == :column
+      assert col_dd.filter_bar.dropdown == :column
       searched_dd = App.handle_key(col_dd, "n")
-      assert searched_dd.filter_dropdown_search == "n"
+      assert searched_dd.filter_bar.dropdown_search == "n"
       picked_col = App.handle_key(searched_dd, :enter)
-      assert picked_col.filter_bar_col == "name"
-      assert picked_col.filter_dropdown == nil
-      assert picked_col.filter_bar_focus_part == :value
+      assert picked_col.filter_bar.col == "name"
+      assert picked_col.filter_bar.dropdown == nil
+      assert picked_col.filter_bar.focus_part == :value
 
       on_op = App.handle_key(picked_col, :shift_tab)
-      assert on_op.filter_bar_focus_part == :op
+      assert on_op.filter_bar.focus_part == :op
       cycled_op = App.handle_key(on_op, :right)
-      assert cycled_op.filter_bar_op == :starts_with
+      assert cycled_op.filter_bar.op == :starts_with
 
       # Unified Filter & Sort Bar exposes Sort pill without Raw SQL mode toggle
       layout = Strata.UI.Renderer.layout({120, 40}, :table_view)
@@ -1077,17 +1098,17 @@ defmodule Strata.UI.AppTest do
 
       # Clicking [Sort ▾] opens unified Sort dropdown
       sort_dd_app = App.handle_mouse(col_open, {:click, rects.sort_rect.x, rects.sort_rect.y})
-      assert sort_dd_app.filter_dropdown == :sort
+      assert sort_dd_app.filter_bar.dropdown == :sort
 
       closed_no_reload =
         App.handle_mouse(col_open, {:click, rects.clear_rect.x, rects.clear_rect.y})
 
-      assert closed_no_reload.filter_bar_open == false
+      assert closed_no_reload.filter_bar.open == false
       assert closed_no_reload.datagrid_state.loading_more == false
       assert closed_no_reload.status_message == "Filter bar closed"
 
-      # Shift+F ('F') in Select mode applies immediate 1-click filter by active cell value
-      one_click = App.handle_key(app, "F")
+      # '=' (or Ctrl+F) in Select mode applies immediate 1-click filter by active cell value
+      one_click = App.handle_key(app, "=")
 
       assert one_click.active_filter == %{
                mode: :builder,
@@ -1099,25 +1120,25 @@ defmodule Strata.UI.AppTest do
 
       # Pressing Enter in Select Mode opens Right Inspector Drawer (and 'I' / Esc toggles it)
       inspected = App.handle_key(app, :enter)
-      assert inspected.inspector_open == true
+      assert inspected.inspector.open == true
 
       # Moving selection down keeps Inspector open for live row/cell tracking
       moved = App.handle_key(inspected, :down)
-      assert moved.inspector_open == true
+      assert moved.inspector.open == true
       assert moved.datagrid_state.selected_cell == {1, 1}
 
       # Pressing Esc while selecting + Inspector open closes Inspector first, keeping :selecting
       esc_once = App.handle_key(moved, :esc)
-      assert esc_once.inspector_open == false
+      assert esc_once.inspector.open == false
       assert esc_once.datagrid_state.mode == :selecting
 
       # Pressing Esc a second time exits Select Mode to :browsing
       esc_twice = App.handle_key(esc_once, :esc)
       assert esc_twice.datagrid_state.mode == :browsing
 
-      # Pressing 'I' toggles Inspector Drawer off cleanly
-      closed_insp = App.handle_key(moved, "I")
-      assert closed_insp.inspector_open == false
+      # Pressing 'p' (or Ctrl+D) toggles Inspector Drawer off cleanly
+      closed_insp = App.handle_key(moved, "p")
+      assert closed_insp.inspector.open == false
     end
 
     test "splits Inspector into independently scrollable Data Field and Row Summary panes with JSON highlighting" do
@@ -1154,37 +1175,37 @@ defmodule Strata.UI.AppTest do
 
       # Scroll Data Field pane independently via mouse wheel (3-line Table-View-matched step) and keyboard
       scrolled_val = App.handle_mouse(app, {:scroll, :down, v_area.x + 2, v_area.y + 2})
-      assert scrolled_val.inspector_value_scroll == 3
-      assert scrolled_val.inspector_summary_scroll == 0
+      assert scrolled_val.inspector.value_scroll == 3
+      assert scrolled_val.inspector.summary_scroll == 0
       assert scrolled_val.datagrid_state.scroll_offset == 0
 
       # Horizontal trackpad jitter inside Inspector must not bounce vertical scroll
       ignored_h = App.handle_mouse(scrolled_val, {:scroll, :left, v_area.x + 2, v_area.y + 2})
-      assert ignored_h.inspector_value_scroll == 3
+      assert ignored_h.inspector.value_scroll == 3
 
       scrolled_val_key = App.handle_key(scrolled_val, "]")
-      assert scrolled_val_key.inspector_value_scroll == 5
+      assert scrolled_val_key.inspector.value_scroll == 5
 
       # Scroll Row Summary pane independently via mouse wheel and keyboard
       scrolled_sum =
         App.handle_mouse(scrolled_val_key, {:scroll, :down, s_area.x + 2, s_area.y + 2})
 
-      assert scrolled_sum.inspector_summary_scroll == 3
-      assert scrolled_sum.inspector_value_scroll == 5
+      assert scrolled_sum.inspector.summary_scroll == 3
+      assert scrolled_sum.inspector.value_scroll == 5
 
-      scrolled_sum_key = App.handle_key(scrolled_sum, "}")
-      assert scrolled_sum_key.inspector_summary_scroll == 5
+      scrolled_sum_key = App.handle_key(scrolled_sum, ".")
+      assert scrolled_sum_key.inspector.summary_scroll == 5
 
       # Format toggle 'm' cycles :auto -> :text -> :raw -> :auto
       fmt1 = App.handle_key(scrolled_sum_key, "m")
-      assert fmt1.inspector_format == :text
-      assert fmt1.inspector_value_scroll == 0
+      assert fmt1.inspector.format == :text
+      assert fmt1.inspector.value_scroll == 0
 
       # Moving selection in grid resets inspector scroll offsets cleanly
       moved_down = App.handle_key(scrolled_sum_key, :down)
       assert moved_down.datagrid_state.selected_cell == {1, 0}
-      assert moved_down.inspector_value_scroll == 0
-      assert moved_down.inspector_summary_scroll == 0
+      assert moved_down.inspector.value_scroll == 0
+      assert moved_down.inspector.summary_scroll == 0
 
       # Clicking a column row inside Summary selects that column in the grid
       clicked_col = App.handle_mouse(app, {:click, s_area.x + 2, s_area.y + 3})
@@ -1259,14 +1280,16 @@ defmodule Strata.UI.AppTest do
           active_view: :table_view,
           selected_table: "products",
           selected_schema: "main",
-          sidebar_nodes: nodes,
-          selected_tree_node_id: "#{prof.id}_main_tbl_products",
+          sidebar: %Strata.UI.State.SidebarState{
+            nodes: nodes,
+            selected_id: "#{prof.id}_main_tbl_products"
+          },
           datagrid_state: grid,
           window_size: {120, 40}
         )
 
-      # 1. Apply Shift+F filter on category='book', then sort by name header -> filter is preserved!
-      filtered = App.handle_key(app, "F")
+      # 1. Apply '=' filter on category='book', then sort by name header -> filter is preserved!
+      filtered = App.handle_key(app, "=")
       tab_id = filtered.active_tab_id
 
       assert_receive {:filter_query_finished, ^tab_id, "category = book", "", {:ok, res1}}, 2_000
@@ -1311,7 +1334,7 @@ defmodule Strata.UI.AppTest do
       areas0 = Strata.UI.Renderer.datagrid_areas(layout0.datagrid, bar_for_dd)
       rects0 = Strata.UI.Renderer.filter_bar_rects(areas0.filter_area, bar_for_dd)
       op_dd_app = App.handle_mouse(bar_for_dd, {:click, rects0.op_rect.x, rects0.op_rect.y})
-      assert op_dd_app.filter_dropdown == :op
+      assert op_dd_app.filter_bar.dropdown == :op
 
       # Mouse scroll while dropdown is open scrolls dropdown items and locks background grid scroll
       scrolled_dd =
@@ -1324,29 +1347,29 @@ defmodule Strata.UI.AppTest do
         })
         |> App.handle_mouse({:scroll, :down, rects0.op_rect.x, rects0.op_rect.y + 4})
 
-      assert scrolled_dd.filter_dropdown_idx == 1
+      assert scrolled_dd.filter_bar.dropdown_idx == 1
       assert scrolled_dd.datagrid_state.scroll_offset == 0
 
       dd_data = Strata.UI.Renderer.filter_dropdown_data(op_dd_app, layout0.datagrid)
       # Click 3rd operator ("=") in dropdown
       clicked_eq = App.handle_mouse(op_dd_app, {:click, dd_data.rect.x + 1, dd_data.rect.y + 3})
-      assert clicked_eq.filter_bar_op == :=
-      assert clicked_eq.filter_dropdown == nil
-      assert clicked_eq.filter_bar_focus_part == :value
+      assert clicked_eq.filter_bar.op == :=
+      assert clicked_eq.filter_bar.dropdown == nil
+      assert clicked_eq.filter_bar.focus_part == :value
 
       # 2. Filter History via Up arrow recalls prior filters, Down steps forward back to empty
       reopened = App.handle_key(sorted_loaded, "/")
-      assert reopened.filter_bar_text == ""
+      assert reopened.filter_bar.text == ""
       recalled = App.handle_key(reopened, :up)
-      assert recalled.filter_bar_text == "book"
-      assert recalled.filter_bar_col == "category"
+      assert recalled.filter_bar.text == "book"
+      assert recalled.filter_bar.col == "category"
 
       cleared_hist = App.handle_key(recalled, :down)
-      assert cleared_hist.filter_bar_text == ""
+      assert cleared_hist.filter_bar.text == ""
 
       # 3. Typing does NOT auto-run; query only executes when clicking [Run] or pressing Enter
       typed = App.handle_key(cleared_hist, "j")
-      assert typed.filter_bar_text == "j"
+      assert typed.filter_bar.text == "j"
       refute_receive {:filter_query_finished, ^tab_id, "* All contains j", "", _}, 100
 
       # 4. Clickable [Run] and [×] pills work cleanly via mouse coordinates
@@ -1355,7 +1378,7 @@ defmodule Strata.UI.AppTest do
       rects = Strata.UI.Renderer.filter_bar_rects(areas.filter_area, typed)
 
       clicked_run = App.handle_mouse(typed, {:click, rects.run_rect.x, rects.run_rect.y})
-      assert clicked_run.filter_bar_focused == false
+      assert clicked_run.filter_bar.focused == false
 
       assert_receive {:filter_query_finished, ^tab_id, "* All contains j", "", {:ok, res_j}},
                      2_000
@@ -1367,7 +1390,7 @@ defmodule Strata.UI.AppTest do
         App.handle_mouse(clicked_run, {:click, rects.clear_rect.x, rects.clear_rect.y})
 
       assert clicked_clear.active_filter == nil
-      assert clicked_clear.filter_bar_open == false
+      assert clicked_clear.filter_bar.open == false
       assert_receive {:table_data_loaded, t_req_id, pid, schema, "products", t_res}, 2_000
 
       {:noreply, reloaded_clear} =
@@ -1383,24 +1406,24 @@ defmodule Strata.UI.AppTest do
       }
 
       sp_app = App.handle_key(browsing_app, "o")
-      assert sp_app.filter_bar_open == true
-      assert sp_app.filter_dropdown == :sort
+      assert sp_app.filter_bar.open == true
+      assert sp_app.filter_bar.dropdown == :sort
       assert Strata.UI.KeyRegistry.determine_context(sp_app) == :filter_bar
 
       # Mouse wheel scroll locks inside sort dropdown without scrolling background grid
       sp_scrolled = App.handle_mouse(sp_app, {:scroll, :down, 50, 10})
-      assert sp_scrolled.filter_dropdown_idx == 1
+      assert sp_scrolled.filter_bar.dropdown_idx == 1
 
       # Pressing Esc while transient sort dropdown is open closes both dropdown and bar
       esc_sort = App.handle_key(sp_app, :esc)
-      assert esc_sort.filter_dropdown == nil
-      assert esc_sort.filter_bar_open == false
+      assert esc_sort.filter_bar.dropdown == nil
+      assert esc_sort.filter_bar.open == false
 
       # Typing narrows columns and Enter sorts the picked column cleanly & collapses transient bar
       sp_typed = App.handle_key(sp_app, "c")
       picked_sort = App.handle_key(sp_typed, :enter)
-      assert picked_sort.filter_dropdown == nil
-      assert picked_sort.filter_bar_open == false
+      assert picked_sort.filter_bar.dropdown == nil
+      assert picked_sort.filter_bar.open == false
       assert picked_sort.datagrid_state.sort_by == {"category", :asc}
 
       assert_receive {:table_sorted_loaded, s2_req_id, "products", {"category", :asc}, s2_res},
@@ -1414,13 +1437,13 @@ defmodule Strata.UI.AppTest do
 
       # 6. Unified bar Tab cycling + Ctrl+G opens current table/filter/sort in SQL Editor tab
       unified = App.handle_key(sorted_cat, "f")
-      assert unified.filter_bar_focus_part == :value
-      assert App.handle_key(unified, :tab).filter_bar_focus_part == :sort
+      assert unified.filter_bar.focus_part == :value
+      assert App.handle_key(unified, :tab).filter_bar.focus_part == :sort
 
       assert unified
              |> App.handle_key(:tab)
              |> App.handle_key(:tab)
-             |> Map.get(:filter_bar_focus_part) == :column
+             |> get_in([:filter_bar, :focus_part]) == :column
 
       {:noreply, typed_for_sql} =
         App.handle_event(%ExRatatui.Event.Paste{content: "book"}, unified)
@@ -1457,39 +1480,41 @@ defmodule Strata.UI.AppTest do
       app =
         App.new(
           focus: :sidebar,
-          sidebar_nodes: [
-            %{
-              id: prof.id,
-              label: "Analytics SQLite (SQLITE)",
-              type: :connection,
-              expanded?: true,
-              children: [
-                %{
-                  id: "#{prof.id}_schema_main",
-                  label: "main",
-                  type: :schema,
-                  expanded?: true,
-                  children: [
-                    %{
-                      id: "#{prof.id}_main_tbl_events",
-                      label: "events",
-                      type: :table,
-                      schema: "main",
-                      children: []
-                    },
-                    %{
-                      id: "#{prof.id}_main_tbl_users",
-                      label: "users",
-                      type: :table,
-                      schema: "main",
-                      children: []
-                    }
-                  ]
-                }
-              ]
-            }
-          ],
-          selected_tree_node_id: prof.id
+          sidebar: %Strata.UI.State.SidebarState{
+            nodes: [
+              %{
+                id: prof.id,
+                label: "Analytics SQLite (SQLITE)",
+                type: :connection,
+                expanded?: true,
+                children: [
+                  %{
+                    id: "#{prof.id}_schema_main",
+                    label: "main",
+                    type: :schema,
+                    expanded?: true,
+                    children: [
+                      %{
+                        id: "#{prof.id}_main_tbl_events",
+                        label: "events",
+                        type: :table,
+                        schema: "main",
+                        children: []
+                      },
+                      %{
+                        id: "#{prof.id}_main_tbl_users",
+                        label: "users",
+                        type: :table,
+                        schema: "main",
+                        children: []
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            selected_id: prof.id
+          }
         )
 
       # 1. Saving edited ConnectionModal stops stale worker & invalidates cache
@@ -1516,7 +1541,7 @@ defmodule Strata.UI.AppTest do
       {:noreply, filter_mode} =
         App.handle_event(%ExRatatui.Event.Key{code: "/", kind: "press"}, app)
 
-      assert filter_mode.sidebar_filter_active == true
+      assert filter_mode.sidebar.filter_active == true
 
       {:noreply, typed_filter} =
         App.handle_event(%ExRatatui.Event.Key{code: "u", kind: "press"}, filter_mode)
@@ -1532,7 +1557,7 @@ defmodule Strata.UI.AppTest do
       query_app = %{
         app
         | active_view: :query_view,
-          selected_tree_node_id: "#{prof.id}_main_tbl_users"
+          sidebar: %{app.sidebar | selected_id: "#{prof.id}_main_tbl_users"}
       }
 
       widgets = Strata.UI.Renderer.render(query_app)
@@ -1618,12 +1643,16 @@ defmodule Strata.UI.AppTest do
 
     test "hotkey fixes: sidebar filter 'q' does not quit, '-' clears sort, 'e'/'E'/'d' unified, Ctrl+P & Ctrl+K work" do
       # 1. Typing 'q' inside sidebar filter types 'q' instead of quitting app
-      filtering_app = App.new(focus: :sidebar, sidebar_filter_active: true, sidebar_filter: "")
+      filtering_app =
+        App.new(
+          focus: :sidebar,
+          sidebar: %Strata.UI.State.SidebarState{filter_active: true, filter: ""}
+        )
 
       assert {:noreply, typed_app} =
                App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: []}, filtering_app)
 
-      assert typed_app.sidebar_filter == "q"
+      assert typed_app.sidebar.filter == "q"
 
       # 2. F4 event toggles Right Inspector Drawer via map_ex_ratatui_key
       grid_app =
@@ -1636,10 +1665,18 @@ defmodule Strata.UI.AppTest do
             )
         )
 
-      {:noreply, f4_app} =
-        App.handle_event(%ExRatatui.Event.Key{code: "f4", modifiers: []}, grid_app)
+      {:noreply, insp_app} =
+        App.handle_event(%ExRatatui.Event.Key{code: "p", modifiers: []}, grid_app)
 
-      assert f4_app.inspector_open == true
+      assert insp_app.inspector.open == true
+
+      # F1..F12 are ignored cleanly and never injected as text into SQL Editor
+      ed_f_test = App.new(focus: :editor)
+
+      {:noreply, ed_after_f} =
+        App.handle_event(%ExRatatui.Event.Key{code: "F8", modifiers: []}, ed_f_test)
+
+      assert hd(ed_after_f.tabs).content == ""
 
       # 3. '-' clears active sort in both :browsing and :selecting modes
       cleared_browsing = App.handle_key(grid_app, "-")
@@ -1653,28 +1690,44 @@ defmodule Strata.UI.AppTest do
       cleared_selecting = App.handle_key(selecting_sorted, "-")
       assert cleared_selecting.datagrid_state.sort_by == nil
 
-      # 4. In :browsing mode, 'e' edits cell, 'E' opens ExportModal, and 'd' marks row for delete
-      editing_from_browsing = App.handle_key(grid_app, "e")
-      assert editing_from_browsing.datagrid_state.editing_cell == {0, 0}
+      # 4. In :browsing mode, 'e'/'d' safely enter :selecting mode instead of mutating; Ctrl+E opens ExportModal
+      selecting_from_e = App.handle_key(grid_app, "e")
+      assert selecting_from_e.datagrid_state.mode == :selecting
+      assert selecting_from_e.datagrid_state.editing_cell == nil
 
-      export_from_browsing = App.handle_key(grid_app, "E")
+      editing_in_select = App.handle_key(selecting_from_e, "e")
+      assert editing_in_select.datagrid_state.editing_cell == {0, 0}
+
+      export_from_browsing = App.handle_key(grid_app, {:ctrl, "e"})
       assert match?([%Strata.UI.Components.ExportModal{}], export_from_browsing.modals)
 
-      deleted_from_browsing = App.handle_key(grid_app, "d")
-      assert MapSet.member?(deleted_from_browsing.datagrid_state.pending_deletes, 0)
+      selecting_from_d = App.handle_key(grid_app, "d")
+      assert selecting_from_d.datagrid_state.mode == :selecting
+      assert MapSet.size(selecting_from_d.datagrid_state.pending_deletes) == 0
 
-      # 5. Ctrl+P opens context-aware ActionsModal from :editor and Ctrl+K clears SQL editor
+      deleted_in_select = App.handle_key(selecting_from_d, "d")
+      assert MapSet.member?(deleted_in_select.datagrid_state.pending_deletes, 0)
+
+      # 5. Ctrl+P opens context-aware ActionsModal from :editor; Ctrl+K kills to EOL and Alt+K clears SQL editor
       editor_app =
         App.new(focus: :editor)
-        |> put_in([Access.key(:tabs), Access.at(0), :content], "SELECT * FROM users")
-        |> put_in([Access.key(:tabs), Access.at(0), :cursor], {0, 19})
+        |> put_in(
+          [Access.key(:tabs), Access.at(0), :content],
+          "SELECT * FROM users\nWHERE id = 1"
+        )
+        |> put_in([Access.key(:tabs), Access.at(0), :cursor], {0, 7})
 
       actions_from_editor = App.handle_key(editor_app, {:ctrl, "p"})
 
       assert [%Strata.UI.Components.ActionsModal{items: items}] = actions_from_editor.modals
       assert hd(items).id == :run_query
 
-      cleared_editor = App.handle_key(editor_app, {:ctrl, "k"})
+      killed_line = App.handle_key(editor_app, {:ctrl, "k"})
+      killed_tab = Enum.find(killed_line.tabs, &(&1.id == killed_line.active_tab_id))
+      assert killed_tab.content == "SELECT \nWHERE id = 1"
+      assert killed_tab.cursor == {0, 7}
+
+      cleared_editor = App.handle_key(editor_app, {:alt, "k"})
       active_tab = Enum.find(cleared_editor.tabs, &(&1.id == cleared_editor.active_tab_id))
       assert active_tab.content == ""
       assert active_tab.cursor == {0, 0}
@@ -1718,13 +1771,13 @@ defmodule Strata.UI.AppTest do
         children: [table_node]
       }
 
-      app = App.new(sidebar_nodes: [conn_node])
+      app = App.new(sidebar: %Strata.UI.State.SidebarState{nodes: [conn_node]})
 
       {:noreply, updated_app} =
         App.handle_info({:connection_schema_loaded, "conn1", conn_node}, app)
 
       assert [%{id: "conn1", expanded?: true, children: [%{id: "conn1_public_tbl_users"}]}] =
-               updated_app.sidebar_nodes
+               updated_app.sidebar.nodes
     end
 
     test "prompts ConfirmModal before closing dirty table tab or quitting and handles discard/cancel/commit" do
@@ -1789,9 +1842,9 @@ defmodule Strata.UI.AppTest do
       assert discard_focused.modals == []
       assert discard_focused.tabs == []
 
-      # 5. Pressing 'q' when dirty tab exists opens ConfirmModal; Discard & Quit stops app
+      # 5. Pressing Ctrl+Q (or q×2) when dirty tab exists opens ConfirmModal; Discard & Quit stops app
       {:noreply, quit_prompted} =
-        App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: []}, app)
+        App.handle_event(%ExRatatui.Event.Key{code: "q", modifiers: ["ctrl"]}, app)
 
       assert [%ConfirmModal{kind: :quit_with_dirty_tabs, can_commit?: true}] =
                quit_prompted.modals
@@ -1889,7 +1942,7 @@ defmodule Strata.UI.AppTest do
       # 2. Filter apply, filter clear, and clear_active_sort preserve edits and warn
       filtered =
         App.handle_key(
-          %{app | filter_bar_open: true, filter_bar_focused: true, filter_bar_text: "Al"},
+          %{app | filter_bar: %{app.filter_bar | open: true, focused: true, text: "Al"}},
           :enter
         )
 
@@ -1994,7 +2047,7 @@ defmodule Strata.UI.AppTest do
 
       # 1. App.new builds idle nodes without starting workers
       app = App.new(focus: :sidebar)
-      manual_node = Enum.find(app.sidebar_nodes, &(&1.id == manual_prof.id))
+      manual_node = Enum.find(app.sidebar.nodes, &(&1.id == manual_prof.id))
       assert [%{id: manual_idle_id}] = manual_node.children
       assert manual_idle_id == "#{manual_prof.id}_idle"
       assert {:error, :not_found} = Strata.ConnectionSupervisor.lookup_worker(manual_prof.id)
@@ -2017,7 +2070,7 @@ defmodule Strata.UI.AppTest do
       assert bootstrapped.connection_statuses[auto_prof.id] == :connecting
 
       # 3. Pressing Enter on idle connection triggers on-demand connection
-      idle_app = %{bootstrapped | selected_tree_node_id: manual_prof.id}
+      idle_app = put_in(bootstrapped.sidebar.selected_id, manual_prof.id)
 
       {:noreply, connecting_app} =
         App.handle_event(%ExRatatui.Event.Key{code: "enter", kind: "press"}, idle_app)
@@ -2057,22 +2110,133 @@ defmodule Strata.UI.AppTest do
       {:noreply, reconciled_app} =
         App.handle_info({:profiles_updated, [manual_prof, auto_prof, extra_prof]}, connected_app)
 
-      preserved_manual = Enum.find(reconciled_app.sidebar_nodes, &(&1.id == manual_prof.id))
+      preserved_manual = Enum.find(reconciled_app.sidebar.nodes, &(&1.id == manual_prof.id))
       refute match?([%{id: ^manual_idle_id}], preserved_manual.children)
-      extra_node = Enum.find(reconciled_app.sidebar_nodes, &(&1.id == extra_prof.id))
+      extra_node = Enum.find(reconciled_app.sidebar.nodes, &(&1.id == extra_prof.id))
       assert [%{id: extra_idle_id}] = extra_node.children
       assert extra_idle_id == "#{extra_prof.id}_idle"
 
       # 5. Pressing 'u' disconnects selected connection and resets it back to idle
       disconnected_app =
-        App.handle_key(%{reconciled_app | selected_tree_node_id: manual_prof.id}, "u")
+        App.handle_key(put_in(reconciled_app.sidebar.selected_id, manual_prof.id), "u")
 
       assert {:error, :not_found} = Strata.ConnectionSupervisor.lookup_worker(manual_prof.id)
       assert disconnected_app.connection_statuses[manual_prof.id] == nil
       assert disconnected_app.status_message =~ "Disconnected"
-      reset_manual = Enum.find(disconnected_app.sidebar_nodes, &(&1.id == manual_prof.id))
+      reset_manual = Enum.find(disconnected_app.sidebar.nodes, &(&1.id == manual_prof.id))
       assert [%{id: reset_idle_id}] = reset_manual.children
       assert reset_idle_id == "#{manual_prof.id}_idle"
+    end
+
+    test "modal z-order captures keys over active inline edit/filter bar and Inspector displays [t] / [F4/Esc]" do
+      grid =
+        %{
+          Strata.UI.Components.DataGrid.new(["id", "user_id"], [[1, 10]],
+            mode: :selecting,
+            selected_cell: {0, 1},
+            foreign_keys: %{"user_id" => %{schema: nil, table: "users", column: "id"}}
+          )
+          | editing_cell: {0, 1}
+        }
+
+      cm = Strata.UI.Components.ConfirmModal.new(table_name: "orders", dirty_count: 1)
+
+      app =
+        App.new(
+          window_size: {120, 40},
+          focus: :datagrid,
+          active_view: :table_view,
+          selected_table: "orders",
+          datagrid_state: grid,
+          inspector: %Strata.UI.State.InspectorState{open: true}
+        )
+        |> App.push_modal(cm)
+
+      {:noreply, after_esc} =
+        App.handle_event(%ExRatatui.Event.Key{code: "esc", modifiers: []}, app)
+
+      # Esc closes the modal rather than cancelling inline edit underneath
+      assert after_esc.modals == []
+      assert after_esc.datagrid_state.editing_cell == {0, 1}
+
+      # Inspector header reflects [t] FK Jump and [F4/Esc]
+      {widgets, _regions} =
+        Strata.UI.Renderer.Inspector.render_with_meta(
+          app,
+          grid,
+          %{x: 0, y: 0, width: 50, height: 20}
+        )
+
+      {val_widget, _rect} = hd(widgets)
+      assert val_widget.block.title =~ "[t]"
+      assert val_widget.block.title =~ "[p/esc]"
+
+      # Clicking a :modal Footer button executes the modal action instead of dismissing the modal
+      conn_app =
+        App.new(window_size: {120, 40})
+        |> App.push_modal(Strata.UI.Components.ConnectionModal.new())
+
+      footer_area = Strata.UI.Renderer.layout_for(conn_app).footer
+      tab_btn = Strata.UI.Components.Footer.clickable_actions(conn_app, footer_area) |> hd()
+      after_footer_click = App.handle_mouse(conn_app, {:click, tab_btn.area.x, footer_area.y})
+      assert length(after_footer_click.modals) == 1
+      assert hd(after_footer_click.modals).focused_field == :driver
+
+      # Modal.clicked_list_index rejects bottom border clicks
+      assert Strata.UI.Modal.clicked_list_index(0, 10, %{x: 0, y: 0, width: 40, height: 12}) ==
+               nil
+
+      assert Strata.UI.Modal.clicked_list_index(0, 9, %{x: 0, y: 0, width: 40, height: 12}) == 9
+    end
+
+    test "execute_sql_query_async runs SQLite query through maybe_offload_to_ets and hydrates DataGrid" do
+      tmp_dir =
+        Path.join(System.tmp_dir!(), "strata_async_sql_#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(tmp_dir)
+      db_path = Path.join(tmp_dir, "async_sql.sqlite3")
+      {:ok, conn} = Exqlite.Sqlite3.open(db_path)
+      :ok = Exqlite.Sqlite3.close(conn)
+
+      prof = %Strata.ConnectionProfile{
+        id: "async_sql_#{System.unique_integer([:positive])}",
+        name: "AsyncSQLite",
+        driver: :sqlite,
+        database: db_path
+      }
+
+      :ok = Strata.ConfigStore.put_profile(prof)
+
+      on_exit(fn ->
+        Strata.ConnectionSupervisor.stop_worker(prof.id)
+        Strata.DataStore.invalidate_connection_cache(prof.id)
+        Strata.ConfigStore.delete_profile(prof.id)
+        File.rm_rf!(tmp_dir)
+      end)
+
+      app =
+        App.new(
+          focus: :editor,
+          active_view: :query_view,
+          sidebar: %Strata.UI.State.SidebarState{selected_id: prof.id}
+        )
+        |> put_in([Access.key(:tabs), Access.at(0), :content], "SELECT 1 AS a, 'hello' AS b;")
+        |> put_in([Access.key(:tabs), Access.at(0), :profile_id], prof.id)
+
+      dispatched = App.execute_sql_query_async(app)
+      assert dispatched.status_message =~ "Executing SQL query"
+
+      assert_receive {:sql_query_finished, req_id, tab_id, elapsed, ^prof, ddl?, res}, 5_000
+      assert {:ok, %{columns: ["a", "b"], rows: [[1, "hello"]]}} = res
+
+      {:noreply, finished} =
+        App.handle_info(
+          {:sql_query_finished, req_id, tab_id, elapsed, prof, ddl?, res},
+          dispatched
+        )
+
+      assert finished.datagrid_state.columns == ["a", "b"]
+      assert finished.datagrid_state.rows == [[1, "hello"]]
     end
   end
 end

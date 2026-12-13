@@ -24,7 +24,14 @@ defmodule Strata.ConnectionSupervisor do
     opts = Keyword.put_new(opts, :name, via_tuple(profile.id, channel))
     spec = {ConnectionWorker, {profile, opts}}
 
-    case DynamicSupervisor.start_child(__MODULE__, spec) do
+    res =
+      try do
+        DynamicSupervisor.start_child(__MODULE__, spec)
+      catch
+        :exit, reason -> {:error, reason}
+      end
+
+    case res do
       {:ok, pid} ->
         {:ok, pid}
 

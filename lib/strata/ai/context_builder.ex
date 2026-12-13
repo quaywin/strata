@@ -212,7 +212,7 @@ defmodule Strata.AI.ContextBuilder do
   end
 
   defp collect_profile_tables(app, profile) do
-    nodes = Map.get(app, :sidebar_nodes, [])
+    nodes = get_in(app, [:sidebar, :nodes]) || []
     profile_id = profile && Map.get(profile, :id)
 
     target_nodes =

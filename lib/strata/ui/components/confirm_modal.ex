@@ -4,6 +4,8 @@ defmodule Strata.UI.Components.ConfirmModal do
   or quitting with uncommitted cell edits, inserts, or deletes).
   """
 
+  @behaviour Strata.UI.Modal
+
   defstruct kind: :close_dirty_tab,
             tab_id: nil,
             target_id: nil,
@@ -64,13 +66,12 @@ defmodule Strata.UI.Components.ConfirmModal do
   """
   @spec handle_key(t(), term()) ::
           t() | {:discard, t()} | {:commit, t()} | {:cancel, t()}
-  def handle_key(%__MODULE__{} = modal, key) when key in [:esc, "n", "N"] do
+  def handle_key(%__MODULE__{} = modal, key) when key in [:esc, "n"] do
     {:cancel, modal}
   end
 
-  def handle_key(%__MODULE__{kind: kind, status: status} = modal, key)
-      when kind in [:confirm_safe_write_sql, :confirm_safe_commit] and key in ["y", "Y"] and
-             status != :saving do
+  def handle_key(%__MODULE__{kind: kind, status: status} = modal, "y")
+      when kind in [:confirm_safe_write_sql, :confirm_safe_commit] and status != :saving do
     {:commit, modal}
   end
 
@@ -82,13 +83,13 @@ defmodule Strata.UI.Components.ConfirmModal do
     %{modal | focused_field: next_button(modal, -1)}
   end
 
-  def handle_key(%__MODULE__{can_commit?: true, status: status} = modal, key)
-      when key in [{:ctrl, "s"}, {:ctrl, "S"}] and status != :saving do
+  def handle_key(%__MODULE__{can_commit?: true, status: status} = modal, {:ctrl, "s"})
+      when status != :saving do
     {:commit, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :discard_button, status: status} = modal, key)
-      when key in [:enter, :space] and status != :saving do
+      when key in [:enter, :space, " "] and status != :saving do
     {:discard, modal}
   end
 
@@ -96,12 +97,12 @@ defmodule Strata.UI.Components.ConfirmModal do
         %__MODULE__{focused_field: :commit_button, can_commit?: true, status: status} = modal,
         key
       )
-      when key in [:enter, :space] and status != :saving do
+      when key in [:enter, :space, " "] and status != :saving do
     {:commit, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :cancel_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:cancel, modal}
   end
 
@@ -110,6 +111,7 @@ defmodule Strata.UI.Components.ConfirmModal do
   @doc """
   Renders structured map representation of `ConfirmModal` for `Renderer`.
   """
+  @impl Strata.UI.Modal
   @spec render(t(), map()) :: map()
   def render(%__MODULE__{} = modal, area) do
     {title, info_fields, discard_label, commit_label, default_msg} =
@@ -207,7 +209,7 @@ defmodule Strata.UI.Components.ConfirmModal do
     button_defs = %{
       discard_button: %{label: discard_label, key: :discard_button, type: :button},
       commit_button: %{label: commit_label, key: :commit_button, type: :button},
-      cancel_button: %{label: "[ Cancel (Esc) ]", key: :cancel_button, type: :button}
+      cancel_button: %{label: "[ Cancel (esc) ]", key: :cancel_button, type: :button}
     }
 
     buttons = Enum.map(visible_buttons(modal), &Map.fetch!(button_defs, &1))
@@ -239,5 +241,10 @@ defmodule Strata.UI.Components.ConfirmModal do
     idx = Enum.find_index(buttons, &(&1 == modal.focused_field)) || 0
     cnt = length(buttons)
     Enum.at(buttons, rem(idx + delta + cnt, cnt))
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{status_message: status_message}, {_w, h}) do
+    Strata.UI.Modal.dynamic_dims(72, 12, 2, status_message, h)
   end
 end

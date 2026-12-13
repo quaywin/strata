@@ -5,6 +5,8 @@ defmodule Strata.UI.Components.UpdateModal do
 
   alias Strata.Updater
 
+  @behaviour Strata.UI.Modal
+
   defstruct current_version: "0.1.0",
             latest_version: nil,
             tag_name: nil,
@@ -144,7 +146,8 @@ defmodule Strata.UI.Components.UpdateModal do
       | status: :updated,
         latest_version: result.version,
         binary_path: result.binary_path,
-        status_message: "✅ Updated to v#{result.version}! Quit [q] and restart strata.",
+        status_message:
+          "✅ Updated to v#{result.version}! Quit (ctrl+q / q×2) and restart strata.",
         focused_field: :close_button
     }
   end
@@ -166,7 +169,7 @@ defmodule Strata.UI.Components.UpdateModal do
   """
   @spec handle_key(t(), term()) ::
           t() | {:check, t()} | {:install, t()} | {:cancel, t()}
-  def handle_key(%__MODULE__{} = modal, key) when key in [:esc, "q", "Q"] do
+  def handle_key(%__MODULE__{} = modal, key) when key in [:esc, "q"] do
     {:cancel, modal}
   end
 
@@ -179,17 +182,17 @@ defmodule Strata.UI.Components.UpdateModal do
   end
 
   def handle_key(%__MODULE__{focused_field: :check_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     if modal.status in [:checking, :updating], do: modal, else: {:check, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :update_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     if modal.status in [:checking, :updating], do: modal, else: {:install, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :close_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:cancel, modal}
   end
 
@@ -244,7 +247,7 @@ defmodule Strata.UI.Components.UpdateModal do
     button_defs = %{
       check_button: %{label: "[🔄 Check for Updates]", key: :check_button, type: :button},
       update_button: %{label: "[⬇ Install Update]", key: :update_button, type: :button},
-      close_button: %{label: "[ Close (Esc) ]", key: :close_button, type: :button}
+      close_button: %{label: "[ Close (esc) ]", key: :close_button, type: :button}
     }
 
     buttons = Enum.map(visible_buttons(modal), &Map.fetch!(button_defs, &1))
@@ -254,6 +257,7 @@ defmodule Strata.UI.Components.UpdateModal do
   @doc """
   Renders structured map representation of the modal for `Renderer`.
   """
+  @impl Strata.UI.Modal
   @spec render(t(), map()) :: map()
   def render(%__MODULE__{} = modal, area) do
     %{
@@ -286,5 +290,10 @@ defmodule Strata.UI.Components.UpdateModal do
       nil -> nil
       line -> String.slice(line, 0, 50)
     end
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{status_message: status_message}, {_w, h}) do
+    Strata.UI.Modal.dynamic_dims(76, 18, 5, status_message, h)
   end
 end

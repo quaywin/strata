@@ -185,4 +185,221 @@ defmodule Strata.SchemaInspectorTest do
     assert [%{label: "(Offline: tcp connect (127.0.0.1:5432): connection refused)"}] =
              tree.children
   end
+
+  defmodule FakeWorker do
+    use GenServer
+
+    def start_link({driver, handler_fn}),
+      do: GenServer.start_link(__MODULE__, {driver, handler_fn})
+
+    @impl true
+    def init(state), do: {:ok, state}
+
+    @impl true
+    def handle_call(:get_driver, _from, {driver, _} = state) do
+      {:reply, driver, state}
+    end
+
+    @impl true
+    def handle_call({:execute_query, sql, params}, _from, {_driver, handler_fn} = state) do
+      {:reply, handler_fn.(sql, params), state}
+    end
+  end
+
+  test "fetch_table_schema/3 and fetch_schema_graph/2 extract Postgres FK metadata via mock worker" do
+    {:ok, worker} =
+      FakeWorker.start_link(
+        {:postgres,
+         fn sql, params ->
+           cond do
+             String.contains?(sql, "FROM information_schema.columns c") and
+                 String.contains?(sql, "$1") ->
+               assert params == ["app", "orders"]
+
+               {:ok,
+                %{
+                  columns: [
+                    "column_name",
+                    "data_type",
+                    "is_nullable",
+                    "column_default",
+                    "key_type"
+                  ],
+                  rows: [
+                    ["id", "uuid", "NO", "gen_random_uuid()", "PRI"],
+                    ["user_id", "uuid", "NO", nil, "FK"]
+                  ]
+                }}
+
+             String.contains?(sql, "c.contype = 'f'") and String.contains?(sql, "$1") and
+                 length(params) == 2 ->
+               assert params == ["app", "orders"]
+
+               {:ok,
+                %{
+                  columns: ["column_name", "ref_schema", "ref_table", "ref_column"],
+                  rows: [["user_id", "auth", "users", "id"]]
+                }}
+
+             String.contains?(sql, "WITH target_tables AS") and
+                 String.contains?(sql, "pg_catalog.pg_attribute") ->
+               {:ok,
+                %{
+                  columns: ["table_schema", "table_name", "column_name", "data_type"],
+                  rows: [
+                    ["auth", "users", "id", "uuid"],
+                    ["app", "orders", "id", "uuid"],
+                    ["app", "orders", "user_id", "uuid"]
+                  ]
+                }}
+
+             String.contains?(sql, "c.contype = 'p'") ->
+               {:ok, %{columns: [], rows: [["auth", "users", "id"], ["app", "orders", "id"]]}}
+
+             String.contains?(sql, "c.contype = 'f'") ->
+               {:ok,
+                %{
+                  columns: [],
+                  rows: [["app", "orders", "user_id", "auth", "users", "id"]]
+                }}
+
+             true ->
+               {:error, :unexpected_query}
+           end
+         end}
+      )
+
+    on_exit(fn -> if Process.alive?(worker), do: GenServer.stop(worker) end)
+
+    assert {:ok, schema_info} =
+             SchemaInspector.fetch_table_schema(worker, "orders",
+               driver: :postgres,
+               schema: "app"
+             )
+
+    assert schema_info.primary_keys == ["id"]
+    assert %{schema: "auth", table: "users", column: "id"} = schema_info.foreign_keys["user_id"]
+    fk_row = Enum.find(schema_info.rows, &(hd(&1) == "user_id"))
+    assert Enum.at(fk_row, 5) == "-> auth.users(id)"
+
+    assert {:ok, graph} = SchemaInspector.fetch_schema_graph(worker, driver: :postgres)
+    assert length(graph.nodes) == 2
+
+    assert [
+             %{
+               from: "app.orders",
+               to: "auth.users",
+               from_col: "user_id",
+               to_col: "id"
+             }
+           ] = graph.edges
+  end
+
+  test "fetch_table_schema/3 and fetch_schema_graph/2 extract MySQL FK metadata via mock worker" do
+    {:ok, worker} =
+      FakeWorker.start_link(
+        {:mysql,
+         fn sql, params ->
+           cond do
+             String.contains?(sql, "SELECT COLUMN_NAME, COLUMN_TYPE") ->
+               assert params == ["shop", "orders"]
+
+               {:ok,
+                %{
+                  columns: [],
+                  rows: [
+                    ["id", "bigint", "NO", nil, "PRI", "auto_increment"],
+                    ["user_id", "bigint", "NO", nil, "MUL", ""]
+                  ]
+                }}
+
+             String.contains?(sql, "REFERENCED_TABLE_NAME IS NOT NULL") and length(params) == 2 ->
+               assert params == ["shop", "orders"]
+
+               {:ok,
+                %{
+                  columns: [],
+                  rows: [["user_id", "shop", "users", "id"]]
+                }}
+
+             String.contains?(sql, "JOIN information_schema.tables t") ->
+               {:ok,
+                %{
+                  columns: [],
+                  rows: [
+                    ["shop", "users", "id", "bigint", "PRI"],
+                    ["shop", "orders", "id", "bigint", "PRI"],
+                    ["shop", "orders", "user_id", "bigint", "MUL"]
+                  ]
+                }}
+
+             String.contains?(sql, "REFERENCED_TABLE_NAME IS NOT NULL") ->
+               {:ok,
+                %{
+                  columns: [],
+                  rows: [["shop", "orders", "user_id", "shop", "users", "id"]]
+                }}
+
+             true ->
+               {:error, :unexpected_query}
+           end
+         end}
+      )
+
+    on_exit(fn -> if Process.alive?(worker), do: GenServer.stop(worker) end)
+
+    assert {:ok, schema_info} =
+             SchemaInspector.fetch_table_schema(worker, "orders", driver: :mysql, schema: "shop")
+
+    assert schema_info.primary_keys == ["id"]
+    assert %{schema: "shop", table: "users", column: "id"} = schema_info.foreign_keys["user_id"]
+    fk_row = Enum.find(schema_info.rows, &(hd(&1) == "user_id"))
+    assert Enum.at(fk_row, 5) == "-> users(id)"
+
+    assert {:ok, graph} = SchemaInspector.fetch_schema_graph(worker, driver: :mysql)
+    assert length(graph.nodes) == 2
+
+    assert [
+             %{
+               from: "shop.orders",
+               to: "shop.users",
+               from_col: "user_id",
+               to_col: "id"
+             }
+           ] = graph.edges
+  end
+
+  test "SQLite FK omits target column resolves to referenced PK and max_tables drops dangling edges" do
+    tmp_dir = Path.join(System.tmp_dir!(), "strata_sq_fk_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+    db_path = Path.join(tmp_dir, "fk_omit.sqlite3")
+    on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+    {:ok, conn} = Exqlite.Sqlite3.open(db_path)
+    :ok = Exqlite.Sqlite3.execute(conn, "CREATE TABLE accounts (acct_id INTEGER PRIMARY KEY);")
+
+    :ok =
+      Exqlite.Sqlite3.execute(
+        conn,
+        "CREATE TABLE invoices (id INTEGER PRIMARY KEY, acct_id INTEGER REFERENCES accounts);"
+      )
+
+    :ok = Exqlite.Sqlite3.close(conn)
+
+    profile = %ConnectionProfile{
+      id: "sq_omit_#{System.unique_integer([:positive])}",
+      name: "OmitCol",
+      driver: :sqlite,
+      database: db_path
+    }
+
+    on_exit(fn -> Strata.ConnectionSupervisor.stop_worker(profile.id) end)
+
+    assert {:ok, info} = SchemaInspector.fetch_table_schema(profile, "invoices")
+    assert %{table: "accounts", column: "acct_id"} = info.foreign_keys["acct_id"]
+
+    assert {:ok, truncated} = SchemaInspector.fetch_schema_graph(profile, max_tables: 1)
+    assert length(truncated.nodes) == 1
+    assert truncated.edges == []
+  end
 end

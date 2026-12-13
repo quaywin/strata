@@ -29,12 +29,9 @@ defmodule Strata.UI.Selection do
     h = max(1, h)
 
     clean_app =
-      Map.merge(app, %{
-        text_selection: nil,
-        selection_screen: nil,
-        selection_bounds: nil,
-        selection_capture?: true
-      })
+      app
+      |> Map.put(:selection, %Strata.UI.State.SelectionState{})
+      |> Map.put(:selection_capture?, true)
 
     %{widgets: widgets, wrapped_regions: wrapped_regions} = Renderer.render_scene(clean_app)
 
@@ -111,7 +108,13 @@ defmodule Strata.UI.Selection do
         if inside_rect?(ax, ay, modal_area), do: inner_rect_bounds(modal_area), else: full
 
       true ->
-        layout = Renderer.layout({w, h}, Map.get(app, :active_view, :table_view))
+        layout =
+          Renderer.layout(
+            {w, h},
+            Map.get(app, :active_view, :table_view),
+            ai_panel_open: get_in(app, [:ai, :panel_open]) == true
+          )
+
         areas = Renderer.datagrid_areas(layout.datagrid, app)
         insp_areas = Renderer.inspector_areas(areas.inspector_area)
         filter_dd = Renderer.filter_dropdown_data(app, layout.datagrid)
@@ -131,6 +134,8 @@ defmodule Strata.UI.Selection do
             insp_areas && insp_areas.summary_area,
             areas.filter_area,
             areas.grid_area,
+            Map.get(layout, :graph),
+            Map.get(layout, :ai_panel),
             editor_rect,
             layout.tabs,
             layout.sidebar,

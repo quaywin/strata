@@ -23,38 +23,46 @@ defmodule Strata.UI.Renderer.DataGrid do
 
     title = build_grid_title(app, grid, total_loaded_rows)
 
-    viewport_h = max(1, area.height - 3)
+    {viewport_h, max_width} = DataGrid.viewport_dims(area)
     max_top = max(0, total_loaded_rows - viewport_h)
     scroll_top = aligned_scroll_top(grid, r_idx, viewport_h, max_top)
+    grid_ver = get_in(app, [:versions, :grid]) || 0
 
-    display_rows = DataGrid.effective_rows_slice(grid, scroll_top, viewport_h)
-    max_width = max(1, area.width - 3)
+    rows_cache_key =
+      {grid_ver, grid.version, grid.ets_tab_id, grid.ets_row_count, grid.total_rows, scroll_top,
+       grid.col_offset, grid.mode, grid.view_mode, grid.sort_by, grid.columns, grid.pending_edits,
+       grid.pending_inserts, grid.pending_deletes, grid.diff_cells,
+       if(is_nil(grid.ets_tab_id), do: grid.rows, else: nil), max_width, viewport_h}
 
-    all_w = DataGrid.static_widths(grid)
-    max_off = DataGrid.max_col_offset(all_w, max_width)
-    col_offset = min(grid.col_offset || 0, max_off)
-    visible_raw_cols = Enum.slice(grid.columns, col_offset, length(grid.columns))
-    col_widths = DataGrid.column_widths_from_all_w(all_w, max_width, col_offset)
+    {max_off, col_offset, visible_columns, visible_col_count, active_col_widths, widths,
+     string_rows, string_header} =
+      Strata.UI.Cache.fetch_latest(:strata_datagrid_rows_cache, rows_cache_key, fn ->
+        display_rows = DataGrid.effective_rows_slice(grid, scroll_top, viewport_h)
+        a_w = DataGrid.static_widths(grid)
+        m_off = DataGrid.max_col_offset(a_w, max_width)
+        c_off = min(grid.col_offset || 0, m_off)
+        vis_raw_cols = Enum.slice(grid.columns, c_off, length(grid.columns))
+        act_col_widths = DataGrid.column_widths_from_all_w(a_w, max_width, c_off)
+        vis_col_count = length(act_col_widths)
+        vis_cols = Enum.take(vis_raw_cols, vis_col_count)
 
-    visible_col_count = Enum.count(col_widths, fn w -> w > 0 end)
-    visible_columns = Enum.take(visible_raw_cols, visible_col_count)
-    active_col_widths = Enum.take(col_widths, visible_col_count)
+        w_list = build_column_widths(vis_cols, act_col_widths)
 
-    widths = build_column_widths(visible_columns, active_col_widths)
+        s_rows =
+          format_visible_rows(
+            display_rows,
+            grid,
+            scroll_top,
+            base_len,
+            c_off,
+            vis_col_count,
+            act_col_widths,
+            max_width
+          )
 
-    string_rows =
-      format_visible_rows(
-        display_rows,
-        grid,
-        scroll_top,
-        base_len,
-        col_offset,
-        visible_col_count,
-        active_col_widths,
-        max_width
-      )
-
-    string_header = format_header(visible_columns, grid.sort_by)
+        s_header = format_header(vis_cols, grid.sort_by)
+        {m_off, c_off, vis_cols, vis_col_count, act_col_widths, w_list, s_rows, s_header}
+      end)
 
     local_row_idx = (r_idx || 0) - scroll_top
     local_col_idx = (c_idx || 0) - col_offset
@@ -124,12 +132,10 @@ defmodule Strata.UI.Renderer.DataGrid do
 
     h_scrollbar =
       if length(grid.columns) > visible_col_count do
-        max_col_off = DataGrid.max_col_offset(all_w, max_width)
-
         [
           {%ExRatatui.Widgets.Scrollbar{
              orientation: :horizontal_bottom,
-             content_length: max(1, max_col_off),
+             content_length: max(1, max_off),
              position: col_offset,
              thumb_symbol: "━",
              track_symbol: "─",
@@ -185,7 +191,7 @@ defmodule Strata.UI.Renderer.DataGrid do
 
     mode_badge =
       cond do
-        grid.editing_cell != nil -> " [EDITING · Enter stage · Ctrl+N NULL · Esc cancel]"
+        grid.editing_cell != nil -> " [EDITING · enter stage · ctrl+n NULL · esc cancel]"
         grid.view_mode == :structure -> " [STRUCTURE]"
         grid.mode == :selecting -> " [SELECT]"
         true -> " [v:Select]"
@@ -264,6 +270,8 @@ defmodule Strata.UI.Renderer.DataGrid do
          active_col_widths,
          max_width
        ) do
+    last_render_w = DataGrid.last_visible_col_width(active_col_widths, max_width)
+
     display_rows
     |> Enum.with_index()
     |> Enum.map(fn {row, rel_r} ->
@@ -277,7 +285,7 @@ defmodule Strata.UI.Renderer.DataGrid do
       |> Enum.with_index()
       |> Enum.map(fn {{cell_val, col_w}, local_c} ->
         abs_c = col_offset + local_c
-        render_w = if local_c == visible_col_count - 1, do: max(col_w, max_width), else: col_w
+        render_w = if local_c == visible_col_count - 1, do: last_render_w, else: col_w
 
         cond do
           deleted? ->
@@ -293,11 +301,22 @@ defmodule Strata.UI.Renderer.DataGrid do
             format_staged_cell_span(cell_val, render_w, :diff, true)
 
           true ->
-            Strata.Formatter.format_cell_span(cell_val, render_w)
+            ellipsize_cell_span(Strata.Formatter.format_cell_span(cell_val, render_w), render_w)
         end
       end)
     end)
   end
+
+  defp ellipsize_cell_span(%ExRatatui.Text.Span{content: text} = span, col_w)
+       when is_binary(text) and col_w >= 4 do
+    if String.length(text) > col_w do
+      %{span | content: String.slice(text, 0, col_w - 1) <> "…"}
+    else
+      span
+    end
+  end
+
+  defp ellipsize_cell_span(span, _col_w), do: span
 
   defp format_header(visible_columns, sort_by) do
     Enum.map(visible_columns, fn col_name ->
@@ -376,7 +395,9 @@ defmodule Strata.UI.Renderer.DataGrid do
 
     inner_w = max(1, col_w - String.length(marker))
     base_span = Strata.Formatter.format_cell_span(val, inner_w)
+
     ExRatatui.Text.Span.new(marker <> base_span.content, style: style)
+    |> ellipsize_cell_span(col_w)
   end
 
   defp render_inline_cell_input(

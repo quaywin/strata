@@ -11,7 +11,19 @@ defmodule Strata.UI.Handlers.Input do
     SQLEditor
   }
 
-  alias Strata.UI.Handlers.{AI, FilterBar, Grid, Inspector, Modals, Mouse, Tabs}
+  alias Strata.UI.Handlers.{
+    AI,
+    FilterBar,
+    Grid,
+    Inspector,
+    ModalActions,
+    Modals,
+    Mouse,
+    SchemaGraph,
+    Tabs
+  }
+
+  alias Strata.UI.Handlers.Sidebar, as: SidebarHandler
 
   alias Strata.UI.{Renderer, StateHelpers}
 
@@ -35,7 +47,31 @@ defmodule Strata.UI.Handlers.Input do
                         "KeypadBegin",
                         "Null",
                         "Insert",
-                        "Unknown"
+                        "Unknown",
+                        "f1",
+                        "f2",
+                        "f3",
+                        "f4",
+                        "f5",
+                        "f6",
+                        "f7",
+                        "f8",
+                        "f9",
+                        "f10",
+                        "f11",
+                        "f12",
+                        "F1",
+                        "F2",
+                        "F3",
+                        "F4",
+                        "F5",
+                        "F6",
+                        "F7",
+                        "F8",
+                        "F9",
+                        "F10",
+                        "F11",
+                        "F12"
                       ])
 
   @doc "Maps an `ExRatatui.Event.Key` code & modifiers into Strata's canonical key format."
@@ -68,8 +104,17 @@ defmodule Strata.UI.Handlers.Input do
       ctrl? and code in [" ", "space", "Space"] ->
         {:ctrl, "space"}
 
-      (ctrl? or super?) and shift? and is_binary(code) and String.downcase(code) == "z" ->
-        {:ctrl_shift, "z"}
+      alt? and code in ["left", "Left"] ->
+        {:alt, :left}
+
+      alt? and code in ["right", "Right"] ->
+        {:alt, :right}
+
+      alt? and code in ["up", "Up"] ->
+        {:alt, :up}
+
+      alt? and code in ["down", "Down"] ->
+        {:alt, :down}
 
       (ctrl? or super?) and is_binary(code) and String.length(code) == 1 ->
         {:ctrl, String.downcase(code)}
@@ -119,24 +164,6 @@ defmodule Strata.UI.Handlers.Input do
       code in ["page_down", "PageDown", "pagedown"] ->
         :page_down
 
-      code in ["f1", "F1"] ->
-        :f1
-
-      code in ["f2", "F2"] ->
-        :f2
-
-      code in ["f3", "F3"] ->
-        :f3
-
-      code in ["f4", "F4"] ->
-        :f4
-
-      code in ["f5", "F5"] ->
-        :f5
-
-      code in ["f6", "F6"] ->
-        :f6
-
       is_binary(code) and code != "" and not MapSet.member?(@non_text_key_codes, code) and
           (String.length(code) == 1 or (not ctrl? and not super? and String.printable?(code))) ->
         code
@@ -146,15 +173,86 @@ defmodule Strata.UI.Handlers.Input do
     end
   end
 
+  @doc """
+  Unified keyboard event dispatcher for `ExRatatui.App.handle_event/2`.
+  Consolidates all modal, filter, sidebar, global, and pane shortcuts into one pipeline.
+  """
+  def dispatch_key(app, key, opts \\ []) do
+    async? = Keyword.get(opts, :async, false)
+
+    app =
+      if Map.get(app, :quit_armed?, false) and key != "q" do
+        %{app | quit_armed?: false}
+      else
+        app
+      end
+
+    cond do
+      match?([_ | _], app.modals) and key != {:ctrl, "v"} ->
+        new_state = dispatch_modal_key(app, key, opts)
+        if new_state.quit_requested?, do: {:stop, new_state}, else: {:noreply, new_state}
+
+      match?(%DataGrid{editing_cell: {_r, _c}}, app.datagrid_state) and Enum.empty?(app.modals) ->
+        {:noreply, Grid.handle_inline_edit_key(app, key, &paste_text/2)}
+
+      app.filter_bar.open and app.filter_bar.focused and Enum.empty?(app.modals) ->
+        {:noreply, FilterBar.handle_filter_bar_key(app, key, filter_callbacks())}
+
+      app.focus == :sidebar and app.sidebar.filter_active and Enum.empty?(app.modals) ->
+        {:noreply, SidebarHandler.handle_sidebar_filter_key(app, key, &Grid.load_table_async/3)}
+
+      app.focus == :graph and app.schema_graph.filter_active and Enum.empty?(app.modals) ->
+        {:noreply, SchemaGraph.handle_key(app, key)}
+
+      key == {:ctrl, "q"} and Enum.empty?(app.modals) ->
+        Tabs.handle_quit_request(%{app | quit_armed?: false})
+
+      key == "q" and app.focus not in [:editor, :ai_panel] and Enum.empty?(app.modals) ->
+        if Map.get(app, :quit_armed?, false) do
+          Tabs.handle_quit_request(%{app | quit_armed?: false})
+        else
+          {:noreply,
+           %{
+             app
+             | quit_armed?: true,
+               status_message: "Press [q] again (or ctrl+q) to quit"
+           }}
+        end
+
+      async? and app.active_view != :graph_view and key in [{:ctrl, "enter"}, {:ctrl, "r"}] ->
+        if StateHelpers.active_tab_kind(app) == :query do
+          {:noreply, Grid.execute_sql_query_async(app)}
+        else
+          {:noreply, Grid.refresh_active_table(app)}
+        end
+
+      async? and app.focus == :sidebar and key in [:enter, :space, " ", "r"] ->
+        SidebarHandler.handle_sidebar_action_async(app, key, &Grid.load_table_async/3)
+
+      async? and app.focus == :sidebar and key == :right ->
+        SidebarHandler.handle_sidebar_right_async(app)
+
+      true ->
+        new_state = handle_key(app, key)
+        if new_state.quit_requested?, do: {:stop, new_state}, else: {:noreply, new_state}
+    end
+  end
+
+  @doc "Dispatches a clicked footer item through the unified key/action pipeline."
+  def dispatch_footer_action(app, %{dispatch: {:action, action_id}}) do
+    ModalActions.execute_actions_modal_item(app, action_id, &handle_key/2)
+  end
+
+  def dispatch_footer_action(app, %{dispatch: {:key, key}}) do
+    case dispatch_key(app, key, async: Map.get(app, :terminal, false)) do
+      {:stop, stopped_app} -> %{stopped_app | quit_requested?: true}
+      {:noreply, next_app} -> next_app
+    end
+  end
+
+  def dispatch_footer_action(app, _item), do: app
+
   @doc "Dispatches keyboard events to the active focus pane or modal handler."
-  def handle_key(%{datagrid_state: %DataGrid{editing_cell: {_r, _c}}} = app, key) do
-    Grid.handle_inline_edit_key(app, key, &paste_text/2)
-  end
-
-  def handle_key(%{filter_bar_open: true, filter_bar_focused: true} = app, key) do
-    FilterBar.handle_filter_bar_key(app, key, filter_callbacks())
-  end
-
   def handle_key(app, {:ctrl, "v"}) do
     case Strata.Clipboard.paste() do
       {:ok, ""} -> %{app | status_message: "📋 Clipboard is empty"}
@@ -163,16 +261,39 @@ defmodule Strata.UI.Handlers.Input do
     end
   end
 
-  def handle_key(%{modals: [top | rest], modal_dropdown: %{} = dd} = app, key) do
-    Modals.handle_modal_dropdown_key(app, top, rest, dd, key)
+  def handle_key(%{modals: [_ | _]} = app, key) do
+    dispatch_modal_key(app, key, [])
   end
 
-  def handle_key(%{modals: [top | rest]} = app, key) do
-    Modals.handle_top_modal_key(app, top, rest, key)
+  def handle_key(%{datagrid_state: %DataGrid{editing_cell: {_r, _c}}} = app, key) do
+    Grid.handle_inline_edit_key(app, key, &paste_text/2)
   end
 
-  def handle_key(app, {:ctrl, "enter"}), do: Grid.run_or_refresh_active(app)
-  def handle_key(app, {:ctrl, "r"}), do: Grid.run_or_refresh_active(app)
+  def handle_key(%{filter_bar: %{open: true, focused: true}} = app, key) do
+    FilterBar.handle_filter_bar_key(app, key, filter_callbacks())
+  end
+
+  def handle_key(%{focus: :sidebar, sidebar: %{filter_active: true}, modals: []} = app, key) do
+    SidebarHandler.handle_sidebar_filter_key(app, key, &Grid.load_table_async/3)
+  end
+
+  def handle_key(%{focus: :graph, schema_graph: %{filter_active: true}} = app, key) do
+    SchemaGraph.handle_key(app, key)
+  end
+
+  def handle_key(%{active_view: view} = app, {:ctrl, "enter"}) when view != :graph_view,
+    do: Grid.run_or_refresh_active(app)
+
+  def handle_key(%{active_view: view} = app, {:ctrl, "r"}) when view != :graph_view,
+    do: Grid.run_or_refresh_active(app)
+
+  def handle_key(app, {:ctrl, "q"}) do
+    case Tabs.handle_quit_request(%{app | quit_armed?: false}) do
+      {:stop, stopped} -> %{stopped | quit_requested?: true}
+      {:noreply, next_app} -> next_app
+    end
+  end
+
   def handle_key(app, {:ctrl, "x"}), do: Grid.cancel_active_query(app)
   def handle_key(app, {:ctrl, "h"}), do: Modals.open_query_history_modal(app)
   def handle_key(app, {:ctrl, "y"}), do: Grid.explain_active_sql(app)
@@ -183,7 +304,11 @@ defmodule Strata.UI.Handlers.Input do
   def handle_key(%{active_view: :table_view} = app, {:ctrl, "g"}),
     do: Tabs.open_table_in_sql_editor(app, &FilterBar.collapse_transient_filter_bar/1)
 
-  def handle_key(app, key) when key in [{:ctrl, "o"}, :f6], do: AI.open_ai_sql_prompt(app)
+  def handle_key(app, {:ctrl, "o"}), do: AI.open_ai_sql_prompt(app)
+
+  def handle_key(%{active_view: view} = app, {:ctrl, "d"}) when view != :graph_view,
+    do: Inspector.toggle_inspector(app)
+
   def handle_key(app, {:ctrl, "w"}), do: Tabs.close_tab(app, app.active_tab_id, [])
   def handle_key(app, {:ctrl, :left}), do: Tabs.cycle_tab(app, -1)
   def handle_key(app, {:ctrl, :right}), do: Tabs.cycle_tab(app, 1)
@@ -201,17 +326,13 @@ defmodule Strata.UI.Handlers.Input do
 
   def handle_key(app, :tab), do: Tabs.cycle_focus(app, :next)
   def handle_key(app, :shift_tab), do: Tabs.cycle_focus(app, :prev)
-  def handle_key(app, :f1), do: Tabs.switch_view(app, :table_view)
-  def handle_key(app, :f2), do: Tabs.switch_view(app, :query_view)
-  def handle_key(app, :f3), do: Grid.toggle_structure_view(app)
-  def handle_key(app, :f4), do: Inspector.toggle_inspector(app)
 
   def handle_key(%{focus: focus} = app, "?") when focus not in [:editor, :ai_panel],
     do: Modals.open_actions_modal(app)
 
   def handle_key(app, {:ctrl, "1"}), do: Tabs.switch_view(app, :table_view)
   def handle_key(app, {:ctrl, "2"}), do: Tabs.switch_view(app, :query_view)
-  def handle_key(app, {:ctrl, "3"}), do: Tabs.set_focus(app, :datagrid)
+  def handle_key(app, {:ctrl, "3"}), do: SchemaGraph.open_schema_graph(app)
 
   def handle_key(%{focus: focus} = app, "1") when focus not in [:editor, :ai_panel],
     do: Tabs.switch_view(app, :table_view)
@@ -220,9 +341,10 @@ defmodule Strata.UI.Handlers.Input do
     do: Tabs.switch_view(app, :query_view)
 
   def handle_key(%{focus: focus} = app, "3") when focus not in [:editor, :ai_panel],
-    do: Tabs.set_focus(app, :datagrid)
+    do: SchemaGraph.open_schema_graph(app)
 
   def handle_key(%{focus: :sidebar} = app, key), do: Sidebar.handle_key(app, key)
+  def handle_key(%{focus: :graph} = app, key), do: SchemaGraph.handle_key(app, key)
   def handle_key(%{focus: :ai_panel} = app, key), do: AI.handle_ai_panel_key(app, key)
 
   def handle_key(%{focus: :editor} = app, key) do
@@ -247,15 +369,14 @@ defmodule Strata.UI.Handlers.Input do
     end
   end
 
-  def handle_key(%{focus: :datagrid} = app, "W") do
+  def handle_key(%{focus: :datagrid} = app, "w") do
     Grid.toggle_watch_mode(app)
   end
 
   def handle_key(%{focus: :datagrid} = app, key) do
     layout = Renderer.layout(app.window_size, app.active_view)
     %{grid_area: grid_area} = Renderer.datagrid_areas(layout.datagrid, app)
-    vh = max(1, grid_area.height - 3)
-    max_w = max(1, grid_area.width - 3)
+    {vh, max_w} = DataGrid.viewport_dims(grid_area)
 
     grid = app.datagrid_state || DataGrid.new()
     prev_cell = grid.selected_cell
@@ -263,18 +384,16 @@ defmodule Strata.UI.Handlers.Input do
 
     app =
       if updated_grid.selected_cell != prev_cell do
-        %{
-          app
-          | datagrid_state: updated_grid,
-            inspector_value_scroll: 0,
-            inspector_summary_scroll: 0
-        }
+        StateHelpers.put_active_tab_fields(app, %{
+          datagrid_state: updated_grid,
+          inspector: %{app.inspector | value_scroll: 0, summary_scroll: 0}
+        })
       else
-        %{app | datagrid_state: updated_grid}
+        StateHelpers.put_active_grid(app, updated_grid)
       end
 
     if app.active_view in [:table_view, :query_view] and
-         key in [:down, :page_down, :end, "j", "J"] do
+         key in [:down, :page_down, :end, "j"] do
       Grid.maybe_load_more(app, vh)
     else
       app
@@ -289,6 +408,9 @@ defmodule Strata.UI.Handlers.Input do
       text == "" ->
         app
 
+      app.modals != [] ->
+        handle_key(app, StateHelpers.clean_inline_paste(text))
+
       match?(%DataGrid{editing_cell: {_r, _c}}, app.datagrid_state) and
           not is_nil(app.inline_input_ref) ->
         StateHelpers.clean_inline_paste(text)
@@ -297,25 +419,27 @@ defmodule Strata.UI.Handlers.Input do
 
         app
 
-      app.filter_bar_open and app.filter_bar_focused ->
+      app.filter_bar.open and app.filter_bar.focused ->
         clean = StateHelpers.clean_inline_paste(text)
+        fb = app.filter_bar
 
-        if app.filter_bar_ref do
+        if fb.ref do
           clean
           |> String.graphemes()
-          |> Enum.each(&ExRatatui.text_input_handle_key(app.filter_bar_ref, &1))
+          |> Enum.each(&ExRatatui.text_input_handle_key(fb.ref, &1))
 
-          %{
-            app
-            | filter_bar_text: ExRatatui.text_input_get_value(app.filter_bar_ref),
-              filter_history_idx: nil
-          }
+          StateHelpers.put_active_filter_bar(app, %{
+            fb
+            | text: ExRatatui.text_input_get_value(fb.ref),
+              history_idx: nil
+          })
         else
-          %{app | filter_bar_text: (app.filter_bar_text || "") <> clean, filter_history_idx: nil}
+          StateHelpers.put_active_filter_bar(app, %{
+            fb
+            | text: (fb.text || "") <> clean,
+              history_idx: nil
+          })
         end
-
-      app.modals != [] ->
-        handle_key(app, StateHelpers.clean_inline_paste(text))
 
       app.focus == :ai_panel ->
         clean =
@@ -325,11 +449,11 @@ defmodule Strata.UI.Handlers.Input do
           |> String.trim_trailing("\n")
 
         if AIChatPanel.long_paste?(clean) do
-          seq = (app.ai_paste_seq || 0) + 1
+          seq = (app.ai.paste_seq || 0) + 1
           token = AIChatPanel.paste_pill_label(seq, clean)
-          pastes = Map.put(app.ai_pastes || %{}, token, clean)
+          pastes = Map.put(app.ai.pastes || %{}, token, clean)
 
-          %{app | ai_pastes: pastes, ai_paste_seq: seq}
+          %{app | ai: %{app.ai | pastes: pastes, paste_seq: seq}}
           |> AI.insert_ai_input_text(token)
         else
           AI.insert_ai_input_text(app, clean)
@@ -343,18 +467,17 @@ defmodule Strata.UI.Handlers.Input do
           app.datagrid_state.columns != [] ->
         grid = app.datagrid_state
         {r, c} = grid.selected_cell
-        orig_val = grid.rows |> Enum.at(r, []) |> Enum.at(c, nil)
+        orig_val = (DataGrid.base_row_at(grid, r) || []) |> Enum.at(c, nil)
         clean = String.replace(text, ~r/[\r\n]+$/, "")
         coerced = Strata.QueryBuilder.coerce_value(clean, orig_val)
         updated_grid = DataGrid.stage_cell_edit(grid, r, c, coerced)
         col_name = Enum.at(grid.columns, c, "Cell")
 
-        %{
-          app
-          | datagrid_state: updated_grid,
-            status_message:
-              "📋 Pasted into #{col_name} (#{DataGrid.dirty_count(updated_grid)} pending · Ctrl+S commit)"
-        }
+        StateHelpers.put_active_grid(app, updated_grid)
+        |> Map.put(
+          :status_message,
+          "📋 Pasted into #{col_name} (#{DataGrid.dirty_count(updated_grid)} pending · ctrl+s commit)"
+        )
 
       true ->
         app
@@ -384,6 +507,14 @@ defmodule Strata.UI.Handlers.Input do
     }
   end
 
+  defp dispatch_modal_key(%{modals: [top | rest], modal_dropdown: %{} = dd} = app, key, _opts) do
+    Modals.handle_modal_dropdown_key(app, top, rest, dd, key)
+  end
+
+  defp dispatch_modal_key(%{modals: [top | rest]} = app, key, opts) do
+    Modals.handle_top_modal_key(app, top, rest, key, opts)
+  end
+
   defp editor_mutating_key?(key) when is_binary(key), do: true
 
   defp editor_mutating_key?(key)
@@ -393,10 +524,10 @@ defmodule Strata.UI.Handlers.Input do
               :delete,
               :tab,
               {:ctrl, "k"},
+              {:alt, "k"},
               {:ctrl, "u"},
               {:ctrl, "z"},
-              {:alt, "z"},
-              {:ctrl_shift, "z"}
+              {:alt, "z"}
             ],
        do: true
 

@@ -69,6 +69,73 @@ defmodule Strata.UI.Components.ActionsModalTest do
       assert :toggle_select_mode in inspector_ids
       assert :cycle_inspector_format in inspector_ids
       assert :clear_sort in inspector_ids
+
+      # :graph and :ai_panel get dedicated action lists instead of DataGrid actions
+      graph_modal = ActionsModal.new(grid, :graph_view, focus: :graph)
+      graph_ids = Enum.map(graph_modal.items, & &1.id)
+      assert :graph_open_table in graph_ids
+      assert :switch_table_view in graph_ids
+      assert :switch_query_view in graph_ids
+      refute :open_schema_graph in graph_ids
+      refute :edit_cell in graph_ids
+
+      ai_modal = ActionsModal.new(grid, :query_view, focus: :ai_panel)
+      ai_ids = Enum.map(ai_modal.items, & &1.id)
+      assert :ai_reset in ai_ids
+      refute :edit_cell in ai_ids
+
+      # Zero duplicate item IDs across all focuses
+      for {view, focus} <- [
+            {:table_view, :sidebar},
+            {:table_view, :datagrid},
+            {:query_view, :editor},
+            {:graph_view, :graph},
+            {:query_view, :ai_panel}
+          ] do
+        ids = Enum.map(ActionsModal.new(grid, view, focus: focus).items, & &1.id)
+        assert length(ids) == length(Enum.uniq(ids))
+      end
+
+      # Editor & AI panel navigation view items use "actions" (no ctrl+1/2/3 ANSI pitfalls)
+      for modal <- [editor_modal, ai_modal] do
+        nav_view_items =
+          Enum.filter(
+            modal.items,
+            &(&1.id in [:switch_table_view, :switch_query_view, :open_schema_graph])
+          )
+
+        assert nav_view_items != []
+
+        Enum.each(nav_view_items, fn item ->
+          assert item.shortcut == "actions"
+        end)
+      end
+
+      # KeyRegistry shortcut labels are 100% lowercase and contain zero F-keys
+      Enum.each(
+        [
+          :commit_changes,
+          :toggle_structure,
+          :toggle_inspector,
+          :open_schema_graph,
+          :clear_editor,
+          :switch_table_view
+        ],
+        fn act ->
+          lbl = KeyRegistry.shortcut_label(act)
+          assert lbl == String.downcase(lbl)
+          refute lbl =~ ~r/\bf\d+\b/
+        end
+      )
+
+      # FanoutPickerModal accepts raw " " Space string to toggle items (defaults to all selected)
+      p1 = %Strata.ConnectionProfile{id: "p1", name: "DB1", driver: :sqlite}
+      fanout = Strata.UI.Components.FanoutPickerModal.new([p1])
+      assert MapSet.member?(fanout.selected_ids, "p1")
+      toggled_off = Strata.UI.Components.FanoutPickerModal.handle_key(fanout, " ")
+      refute MapSet.member?(toggled_off.selected_ids, "p1")
+      toggled_on = Strata.UI.Components.FanoutPickerModal.handle_key(toggled_off, " ")
+      assert MapSet.member?(toggled_on.selected_ids, "p1")
     end
   end
 
@@ -82,8 +149,8 @@ defmodule Strata.UI.Components.ActionsModalTest do
       assert KeyRegistry.determine_context(dirty_app) == :datagrid_dirty
 
       dirty_keys = Enum.map(KeyRegistry.get_shortcuts(dirty_app), &elem(&1, 0))
-      assert "Ctrl+S" in dirty_keys
-      assert "Ctrl+Z" in dirty_keys
+      assert "ctrl+s" in dirty_keys
+      assert "ctrl+z" in dirty_keys
       assert "?" in dirty_keys
 
       editing_app =
@@ -95,8 +162,8 @@ defmodule Strata.UI.Components.ActionsModalTest do
       assert KeyRegistry.determine_context(editing_app) == :datagrid_editing
 
       editor_keys = Enum.map(KeyRegistry.get_shortcuts(App.new(focus: :editor)), &elem(&1, 0))
-      assert "Ctrl+Space" in editor_keys
-      assert "Ctrl+P" in editor_keys
+      assert "ctrl+space" in editor_keys
+      assert "ctrl+p" in editor_keys
 
       browsing_keys =
         App.new(focus: :datagrid, active_view: :table_view, datagrid_state: DataGrid.new())
@@ -104,8 +171,8 @@ defmodule Strata.UI.Components.ActionsModalTest do
         |> Enum.map(&elem(&1, 0))
 
       assert "v" in browsing_keys
-      assert "Ctrl+G" in browsing_keys
-      assert "E" in browsing_keys
+      assert "ctrl+g" in browsing_keys
+      assert "ctrl+e" in browsing_keys
     end
   end
 end

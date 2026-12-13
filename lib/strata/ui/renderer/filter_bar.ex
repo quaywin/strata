@@ -14,14 +14,15 @@ defmodule Strata.UI.Renderer.FilterBar do
   """
   @spec filter_dropdown_data(map(), Layout.rect()) :: map() | nil
   def filter_dropdown_data(app, total_area) do
-    kind = Map.get(app, :filter_dropdown)
-    filter_open? = Map.get(app, :filter_bar_open, false)
+    fb = Map.get(app, :filter_bar)
+    kind = fb && fb.dropdown
+    filter_open? = (fb && fb.open) == true
 
     if kind in [:column, :op, :sort] and filter_open? do
       %{filter_area: f_area} = Layout.datagrid_areas(total_area, app)
 
       if f_area do
-        build_dropdown_data(app, kind, f_area, total_area)
+        build_dropdown_data(app, fb, kind, f_area, total_area)
       else
         nil
       end
@@ -30,7 +31,7 @@ defmodule Strata.UI.Renderer.FilterBar do
     end
   end
 
-  defp build_dropdown_data(app, kind, f_area, total_area) do
+  defp build_dropdown_data(app, fb, kind, f_area, total_area) do
     rects = filter_bar_rects(f_area, app)
 
     anchor =
@@ -43,7 +44,7 @@ defmodule Strata.UI.Renderer.FilterBar do
     grid = Map.get(app, :datagrid_state) || DataGrid.new()
 
     search =
-      String.downcase(String.trim(to_string(Map.get(app, :filter_dropdown_search, ""))))
+      String.downcase(String.trim(to_string(fb.dropdown_search || "")))
 
     items = dropdown_items(kind, grid, search)
 
@@ -55,14 +56,14 @@ defmodule Strata.UI.Renderer.FilterBar do
     max_h = max(4, total_area.y + total_area.height - y)
     h = min(min(13, max_h), max(3, length(items) + 2))
 
-    idx = min(max(0, Map.get(app, :filter_dropdown_idx, 0)), max(0, length(items) - 1))
+    idx = min(max(0, fb.dropdown_idx || 0), max(0, length(items) - 1))
 
     %{
       kind: kind,
       rect: %{x: x, y: y, width: w, height: h},
       items: items,
       selected_index: idx,
-      search: Map.get(app, :filter_dropdown_search, "")
+      search: fb.dropdown_search || ""
     }
   end
 
@@ -151,7 +152,7 @@ defmodule Strata.UI.Renderer.FilterBar do
             :column -> " Select Column (type to search) "
             :op -> " Select Operator "
             :sort when search != "" -> " ↕ Sort: #{search}▏ "
-            :sort -> " ↕ Sort by Column (Enter/Esc) "
+            :sort -> " ↕ Sort by Column (enter/esc) "
           end
 
         list_items =
@@ -223,8 +224,8 @@ defmodule Strata.UI.Renderer.FilterBar do
     sort_rect = %{x: sort_x, y: inner_y, width: sort_w, height: 1}
 
     avail = max(6, sort_x - inner_x - 1)
-    col_str = Map.get(app, :filter_bar_col, "* All") || "* All"
-    op = Map.get(app, :filter_bar_op, :contains) || :contains
+    col_str = get_in(app, [:filter_bar, :col]) || "* All"
+    op = get_in(app, [:filter_bar, :op]) || :contains
     op_label = Strata.QueryBuilder.operator_label(op)
 
     col_text = " #{col_str} ▾ "
@@ -251,15 +252,15 @@ defmodule Strata.UI.Renderer.FilterBar do
   def render(_app, nil), do: []
 
   def render(app, f_area) do
-    focused? = Map.get(app, :filter_bar_focused, false)
-    focus_part = Map.get(app, :filter_bar_focus_part, :value)
+    focused? = get_in(app, [:filter_bar, :focused]) == true
+    focus_part = get_in(app, [:filter_bar, :focus_part]) || :value
     border_fg = if focused?, do: :yellow, else: :cyan
 
     title =
       if focused? do
-        " 🔍 Filter & Sort (Enter/[Run] Apply · ↑ History · Tab Col/Op/Sort · Ctrl+G SQL Tab · Ctrl+L Reset) "
+        " 🔍 Filter & Sort (enter/[Run] apply · ↑ history · tab col/op/sort · ctrl+g sql tab · ctrl+l reset) "
       else
-        " 🔍 Active Filter & Sort ([f] Edit · [o] Sort · [Ctrl+G] SQL Tab · [Ctrl+L] Reset · [Esc] Hide) "
+        " 🔍 Active Filter & Sort ([f] edit · [o] sort · [ctrl+g] sql tab · [ctrl+l] reset · [esc] hide) "
       end
 
     f_rect = Layout.to_rect(f_area)
@@ -300,8 +301,8 @@ defmodule Strata.UI.Renderer.FilterBar do
 
     value_widgets = render_filter_value_widget(app, rects.val_rect, focused?, focus_part)
 
-    col_str = Map.get(app, :filter_bar_col, "* All") || "* All"
-    op = Map.get(app, :filter_bar_op, :contains) || :contains
+    col_str = get_in(app, [:filter_bar, :col]) || "* All"
+    op = get_in(app, [:filter_bar, :op]) || :contains
     op_label = Strata.QueryBuilder.operator_label(op)
 
     col_style =
@@ -325,7 +326,8 @@ defmodule Strata.UI.Renderer.FilterBar do
   end
 
   defp render_filter_value_widget(app, v_rect, focused?, focus_part) do
-    op = Map.get(app, :filter_bar_op, :contains)
+    op = get_in(app, [:filter_bar, :op]) || :contains
+    fb_ref = get_in(app, [:filter_bar, :ref])
     no_val_needed? = op in [:is_null, :is_not_null]
     rect = Layout.to_rect(v_rect)
 
@@ -333,22 +335,22 @@ defmodule Strata.UI.Renderer.FilterBar do
       no_val_needed? ->
         [
           {%ExRatatui.Widgets.Paragraph{
-             text: "(no value needed — Enter to apply)",
+             text: "(no value needed — enter to apply)",
              style: %Style{fg: :dark_gray}
            }, rect}
         ]
 
-      focused? and focus_part == :value and not is_nil(Map.get(app, :filter_bar_ref)) ->
+      focused? and focus_part == :value and not is_nil(fb_ref) ->
         [
           {%ExRatatui.Widgets.TextInput{
-             state: app.filter_bar_ref,
+             state: fb_ref,
              style: %Style{fg: :white, bg: :dark_gray},
              cursor_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]}
            }, rect}
         ]
 
       true ->
-        raw_txt = Map.get(app, :filter_bar_text, "")
+        raw_txt = get_in(app, [:filter_bar, :text]) || ""
         txt = if raw_txt == "", do: "type value to filter...", else: raw_txt
 
         style =

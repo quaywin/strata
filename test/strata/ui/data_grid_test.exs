@@ -62,7 +62,7 @@ defmodule Strata.UI.Components.DataGridTest do
       assert updated_app.modals == []
       assert updated_app.status_message =~ "Copied name: Alice"
 
-      {row_copied_app, _} = DataGrid.handle_key(app, selecting_grid, "Y")
+      {row_copied_app, _} = DataGrid.handle_key(app, selecting_grid, "y")
       assert row_copied_app.status_message =~ "Copied row 1 (4 cols)"
 
       # Preserves real newlines in multiline printable cells when copying
@@ -78,7 +78,7 @@ defmodule Strata.UI.Components.DataGridTest do
       assert {:ok, "line1\nline2"} = Strata.Clipboard.paste()
 
       # Browsing mode also copies active cell directly; empty grid reports no data
-      {browse_copy_app, _} = DataGrid.handle_key(app, grid, "C")
+      {browse_copy_app, _} = DataGrid.handle_key(app, grid, "c")
       assert browse_copy_app.status_message =~ "Copied id: 1"
       assert {:ok, "1"} = Strata.Clipboard.paste()
 
@@ -111,15 +111,20 @@ defmodule Strata.UI.Components.DataGridTest do
       assert scrolled_up.scroll_offset == 0
     end
 
-    test "selecting mode supports page_down, page_up, g, and G navigation", %{grid: grid} do
+    test "selecting mode supports page_down, page_up, home, and end navigation", %{grid: grid} do
       selecting_grid = %{grid | mode: :selecting, selected_cell: {1, 0}}
       app = App.new(focus: :datagrid, datagrid_state: selecting_grid)
 
-      {_app, bottom} = DataGrid.handle_key(app, selecting_grid, "G")
+      {_app, bottom} = DataGrid.handle_key(app, selecting_grid, :end)
       assert elem(bottom.selected_cell, 0) == 4
 
-      {_app, top} = DataGrid.handle_key(app, bottom, "g")
+      {_app, top} = DataGrid.handle_key(app, bottom, :home)
       assert top.selected_cell == {0, 0}
+
+      # Pressing Space as raw " " enters Select Mode in live TUI events
+      browsing = %{grid | mode: :browsing}
+      {_app, from_space} = DataGrid.handle_key(app, browsing, " ")
+      assert from_space.mode == :selecting
     end
   end
 
@@ -135,7 +140,14 @@ defmodule Strata.UI.Components.DataGridTest do
       assert updated_grid.selected_cell == {1, 0}
 
       {_app, scrolled_grid} = DataGrid.handle_key(app, updated_grid, :page_down, viewport_h: 2)
-      assert scrolled_grid.scroll_offset == 3
+      assert scrolled_grid.scroll_offset == 1
+
+      # Larger grid respects viewport-aware page_step = max(1, viewport_h - 1)
+      big_rows = Enum.map(1..40, fn i -> [i, "User #{i}", "Role", "2026-01-01"] end)
+      big_grid = DataGrid.new(grid.columns, big_rows)
+      {_app, big_scrolled} = DataGrid.handle_key(app, big_grid, :page_down, viewport_h: 20)
+      assert big_scrolled.scroll_offset == 19
+      assert big_scrolled.selected_cell == {19, 0}
     end
   end
 
@@ -280,6 +292,135 @@ defmodule Strata.UI.Components.DataGridTest do
       assert DataGrid.effective_rows_slice(direct_override, 0, 5) == [
                [99, "Zoe", "user", "2026-02-01"]
              ]
+    end
+
+    test "horizontal scroll_viewport advances offset to expose new column and clamps cursor" do
+      cols = ["id", "first_col", "second_col", "third_col_wide"]
+      rows = [[1, "alpha_val", "bravo_val", "charlie_very_wide_val"]]
+      grid = DataGrid.new(cols, rows)
+
+      # With narrow max_width, only cols 0..1 initially fit -> scroll_viewport(:right) shifts to expose col 2
+      scrolled_right = DataGrid.scroll_viewport(grid, :right, 20, max_width: 18, h_step: 1)
+      assert scrolled_right.col_offset >= 1
+      {_, c} = scrolled_right.selected_cell
+      assert c >= scrolled_right.col_offset
+
+      all_w = DataGrid.static_widths(grid)
+      vis_after = DataGrid.column_widths(all_w, 18, scrolled_right.col_offset)
+      assert c <= scrolled_right.col_offset + length(vis_after) - 1
+
+      # max_col_offset matches expected bounds on narrow and wide sets
+      narrow_max = DataGrid.max_col_offset(all_w, 18)
+      assert narrow_max > 0
+      assert narrow_max + length(DataGrid.column_widths(all_w, 18, narrow_max)) - 1 == 3
+      assert DataGrid.max_col_offset([3, 4, 5], 80) == 0
+    end
+
+    test "append_rows updates cached_static_widths on in-memory and ETS grids" do
+      in_mem = DataGrid.new(["id", "label"], [[1, "ok"]])
+      assert Enum.at(in_mem.cached_static_widths, 1) < 20
+
+      expanded = DataGrid.append_rows(in_mem, [[2, "very_long_appended_label"]], false)
+      assert Enum.at(expanded.cached_static_widths, 1) >= 24
+
+      tab_id = "test_grid_widths_#{System.unique_integer([:positive])}"
+      Strata.DataStore.put_tab_grid(tab_id, ["id", "label"], [[1, "ok"]])
+      ets_grid = DataGrid.new(["id", "label"], [[1, "ok"]], ets_tab_id: tab_id)
+      ets_expanded = DataGrid.append_rows(ets_grid, [[2, "ets_wide_appended_label"]], false)
+      assert Enum.at(ets_expanded.cached_static_widths, 1) >= 23
+    end
+
+    test "Mouse.drain_scroll_events coalesces consecutive identical scroll bursts" do
+      pid = self()
+
+      send(pid, %ExRatatui.Event.Mouse{kind: "scroll_down", x: 12, y: 8})
+      send(pid, %ExRatatui.Event.Mouse{kind: "scroll_down", x: 13, y: 8})
+      send(pid, %ExRatatui.Event.Mouse{kind: "scroll_down", x: 14, y: 8})
+
+      assert {:scroll, :down, 14, 8, 4} =
+               Strata.UI.Handlers.Mouse.drain_scroll_events({:scroll, :down, 11, 8})
+    end
+
+    test "max_col_offset handles proportional compression accurately and ETS grids expose full base_row_at" do
+      assert DataGrid.max_col_offset([10, 10, 20], 25) == 0
+      assert DataGrid.max_col_offset([5, 5, 5, 36], 25) == 0
+
+      tab_id = "ets_base_#{System.unique_integer([:positive])}"
+      many_rows = Enum.map(1..220, fn i -> [i, "row_#{i}"] end)
+      grid = DataGrid.new(["id", "label"], many_rows) |> DataGrid.maybe_promote_to_ets(tab_id)
+      assert length(grid.rows) == 50
+      assert DataGrid.base_row_at(grid, 150) == [151, "row_151"]
+      assert DataGrid.base_row_at(grid, 999) == nil
+
+      # Export :all writes all 220 ETS rows rather than truncating to the 50 preview rows
+      export_path =
+        Path.join(
+          System.tmp_dir!(),
+          "strata_ets_export_#{System.unique_integer([:positive])}.csv"
+        )
+
+      on_exit(fn -> File.rm(export_path) end)
+      app = Strata.UI.App.new(datagrid_state: grid, selected_table: "big_table")
+
+      modal =
+        Strata.UI.Components.ExportModal.new(format: :csv, scope: :all, file_path: export_path)
+
+      exported =
+        Strata.UI.Handlers.GridEditing.export_grid_data(app, modal, :csv, export_path, :all)
+
+      assert exported.status_message =~ "Exported 220 rows"
+      assert File.read!(export_path) |> String.split("\n", trim: true) |> length() == 221
+    end
+
+    test "FilterDropdown handles raw Space (\" \") to select when search is empty and search when non-empty" do
+      grid = DataGrid.new(["id", "first name", "email"], [[1, "Alice", "a@b.c"]])
+
+      app =
+        Strata.UI.App.new(
+          focus: :datagrid,
+          active_view: :table_view,
+          datagrid_state: grid,
+          window_size: {120, 40}
+        )
+        |> Strata.UI.Handlers.FilterDropdown.open_filter_dropdown(:column)
+
+      callbacks = Strata.UI.Handlers.Input.filter_callbacks()
+
+      # Move to index 1 ("id") and press raw Space " " with empty search -> selects "id" & closes dropdown
+      moved = Strata.UI.Handlers.FilterDropdown.handle_filter_dropdown_key(app, :down, callbacks)
+
+      selected =
+        Strata.UI.Handlers.FilterDropdown.handle_filter_dropdown_key(moved, " ", callbacks)
+
+      assert selected.filter_bar.dropdown == nil
+      assert selected.filter_bar.col == "id"
+
+      # With non-empty dropdown_search, raw Space appends to search instead of closing
+      searching = %{
+        app
+        | filter_bar: %{app.filter_bar | dropdown_search: "first", dropdown_idx: 2}
+      }
+
+      appended =
+        Strata.UI.Handlers.FilterDropdown.handle_filter_dropdown_key(searching, " ", callbacks)
+
+      assert appended.filter_bar.dropdown == :column
+      assert appended.filter_bar.dropdown_search == "first "
+      assert appended.filter_bar.dropdown_idx == 0
+    end
+
+    test "pressing r in datagrid on a query tab triggers SQL execution instead of ignoring" do
+      grid = DataGrid.new(["id"], [[1]])
+
+      app =
+        Strata.UI.App.new(
+          focus: :datagrid,
+          active_view: :query_view,
+          datagrid_state: grid
+        )
+
+      {res_app, _} = DataGrid.handle_key(app, grid, "r")
+      assert res_app.status_message =~ "Cannot execute empty SQL query"
     end
   end
 end

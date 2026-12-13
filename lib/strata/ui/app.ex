@@ -5,21 +5,20 @@ defmodule Strata.UI.App do
   dispatching to `Strata.UI.Handlers.*`, and exposes stable public delegates.
   """
   use ExRatatui.App
+  use Strata.UI.State.TabAccess
 
   alias Strata.UI.Components.{
-    AISettingsModal,
-    ConnectionModal,
     DataGrid,
     Sidebar
   }
 
-  alias Strata.UI.Handlers.{AI, FilterBar, Grid, Input, Inspector, Modals, Tabs}
+  alias Strata.UI.Handlers.{AI, FilterBar, Grid, Input, Inspector, Modals, SchemaGraph, Tabs}
   alias Strata.UI.Handlers.Sidebar, as: SidebarHandler
 
   alias Strata.UI.{Renderer, StateHelpers}
 
-  @type focus_pane :: :sidebar | :editor | :datagrid | :ai_panel
-  @type active_view :: :table_view | :query_view
+  @type focus_pane :: :sidebar | :editor | :datagrid | :ai_panel | :graph
+  @type active_view :: :table_view | :query_view | :graph_view
   @type tab_kind :: :table | :query
   @type tab :: map()
 
@@ -33,14 +32,12 @@ defmodule Strata.UI.App do
           active_tab_id: String.t() | nil,
           closed_tabs: [map()],
           modals: [map()],
-          sidebar_nodes: [map()],
-          selected_tree_node_id: String.t() | nil,
+          sidebar: Strata.UI.State.SidebarState.t(),
           datagrid_state: DataGrid.t() | nil,
           mouse_enabled: boolean(),
           window_size: {pos_integer(), pos_integer()},
           status_message: String.t(),
           scroll_lock: {atom(), integer(), integer()} | nil,
-          sidebar_scroll_offset: non_neg_integer(),
           connection_statuses: map(),
           last_grid_click: {{non_neg_integer(), non_neg_integer()}, integer()} | nil,
           terminal: boolean(),
@@ -49,44 +46,19 @@ defmodule Strata.UI.App do
           inline_input_ref: reference() | nil,
           structure_restore_grid: DataGrid.t() | nil,
           active_filter: map() | nil,
-          filter_bar_open: boolean(),
-          filter_bar_focused: boolean(),
-          filter_bar_transient: boolean(),
-          filter_bar_focus_part: :column | :op | :value | :sort,
-          filter_bar_col: String.t(),
-          filter_bar_op: atom(),
-          filter_bar_ref: reference() | nil,
-          filter_bar_text: String.t(),
-          ai_request: map() | nil,
-          ai_panel_open: boolean(),
-          ai_panel_focus: :input | :history,
-          ai_input_text: String.t(),
-          ai_input_cursor: non_neg_integer(),
-          ai_pastes: map(),
-          ai_paste_seq: non_neg_integer(),
-          ai_history_scroll: non_neg_integer(),
-          ai_selected_msg_idx: non_neg_integer() | nil,
-          filter_history: map(),
-          filter_history_idx: non_neg_integer() | nil,
-          filter_history_draft: map() | nil,
-          filter_dropdown: :column | :op | :sort | nil,
-          filter_dropdown_idx: non_neg_integer(),
-          filter_dropdown_search: String.t(),
-          inspector_open: boolean(),
-          inspector_value_scroll: non_neg_integer(),
-          inspector_summary_scroll: non_neg_integer(),
-          inspector_format: :auto | :json | :text | :raw,
-          sidebar_filter: String.t(),
-          sidebar_filter_active: boolean(),
-          drag_anchor: {integer(), integer()} | nil,
-          text_selection: {{integer(), integer()}, {integer(), integer()}} | nil,
-          selection_screen: map() | nil,
-          selection_bounds: map() | nil,
+          filter_bar: Strata.UI.State.FilterBarState.t(),
+          ai: Strata.UI.State.AIState.t(),
+          inspector: Strata.UI.State.InspectorState.t(),
+          selection: Strata.UI.State.SelectionState.t(),
+          schema_graph: Strata.UI.State.SchemaGraphState.t(),
           update_info: map() | nil,
           modal_dropdown: map() | nil,
           versions: Strata.UI.State.Versions.t(),
           pending_commit_action:
             {:close_tab, String.t()} | {:refresh_tab, String.t() | nil, String.t()} | :quit | nil,
+          jump_history: [map()],
+          live_bridge_pid: pid() | nil,
+          quit_armed?: boolean(),
           quit_requested?: boolean()
         }
 
@@ -99,14 +71,12 @@ defmodule Strata.UI.App do
             active_tab_id: nil,
             closed_tabs: [],
             modals: [],
-            sidebar_nodes: [],
-            selected_tree_node_id: nil,
+            sidebar: %Strata.UI.State.SidebarState{},
             datagrid_state: nil,
             mouse_enabled: true,
             window_size: {120, 40},
             status_message: "Ready",
             scroll_lock: nil,
-            sidebar_scroll_offset: 0,
             connection_statuses: %{},
             last_grid_click: nil,
             terminal: false,
@@ -115,44 +85,18 @@ defmodule Strata.UI.App do
             inline_input_ref: nil,
             structure_restore_grid: nil,
             active_filter: nil,
-            filter_bar_open: false,
-            filter_bar_focused: false,
-            filter_bar_transient: false,
-            filter_bar_focus_part: :value,
-            filter_bar_col: "* All",
-            filter_bar_op: :contains,
-            filter_bar_ref: nil,
-            filter_bar_text: "",
-            ai_request: nil,
-            ai_panel_open: false,
-            ai_panel_focus: :input,
-            ai_input_text: "",
-            ai_input_cursor: 0,
-            ai_pastes: %{},
-            ai_paste_seq: 0,
-            ai_history_scroll: 0,
-            ai_selected_msg_idx: nil,
-            filter_history: %{},
-            filter_history_idx: nil,
-            filter_history_draft: nil,
-            filter_dropdown: nil,
-            filter_dropdown_idx: 0,
-            filter_dropdown_search: "",
-            inspector_open: false,
-            inspector_value_scroll: 0,
-            inspector_summary_scroll: 0,
-            inspector_format: :auto,
-            sidebar_filter: "",
-            sidebar_filter_active: false,
-            drag_anchor: nil,
-            text_selection: nil,
-            selection_screen: nil,
-            selection_bounds: nil,
+            filter_bar: %Strata.UI.State.FilterBarState{},
+            ai: %Strata.UI.State.AIState{},
+            inspector: %Strata.UI.State.InspectorState{},
+            selection: %Strata.UI.State.SelectionState{},
+            schema_graph: %Strata.UI.State.SchemaGraphState{},
             update_info: nil,
             modal_dropdown: nil,
             versions: %Strata.UI.State.Versions{},
             pending_commit_action: nil,
+            jump_history: [],
             live_bridge_pid: nil,
+            quit_armed?: false,
             quit_requested?: false
 
   @env Application.compile_env(:strata, :env, :prod)
@@ -182,6 +126,8 @@ defmodule Strata.UI.App do
   defdelegate disconnect_selected_connection(state), to: SidebarHandler
 
   defdelegate load_table_async(app, table_name, opts \\ []), to: Grid
+  defdelegate jump_to_foreign_key(app), to: Grid
+  defdelegate jump_back_from_fk(app), to: Grid
   defdelegate refresh_active_table(app, opts \\ []), to: Grid
   defdelegate toggle_structure_view(app), to: Grid
   defdelegate sort_active_table_by_col(app, col_idx), to: Grid
@@ -213,6 +159,7 @@ defmodule Strata.UI.App do
     })
   end
 
+  defdelegate open_schema_graph(app, opts \\ []), to: SchemaGraph
   defdelegate toggle_inspector(app), to: Inspector
   defdelegate open_inspector(app), to: Inspector
   defdelegate dismiss_grid_overlays(app), to: Inspector
@@ -257,6 +204,10 @@ defmodule Strata.UI.App do
         (Keyword.get(opts, :active_view) == :table_view and
            Keyword.has_key?(opts, :datagrid_state))
 
+    init_inspector =
+      Keyword.get(opts, :inspector) ||
+        %Strata.UI.State.InspectorState{open: Keyword.get(opts, :inspector_open, false)}
+
     {initial_tabs, initial_active_id, initial_view} =
       if explicit_tabs? do
         t_list = Keyword.get(opts, :tabs, [])
@@ -273,7 +224,7 @@ defmodule Strata.UI.App do
               schema: Keyword.get(opts, :selected_schema),
               datagrid_state: Keyword.get(opts, :datagrid_state, DataGrid.new([], [])),
               active_filter: Keyword.get(opts, :active_filter),
-              inspector_open: Keyword.get(opts, :inspector_open, false)
+              inspector: init_inspector
             )
 
           {[t], "tab_1", :table_view}
@@ -281,7 +232,7 @@ defmodule Strata.UI.App do
           q =
             StateHelpers.build_query_tab("tab_1", "Query 1",
               datagrid_state: Keyword.get(opts, :datagrid_state),
-              inspector_open: Keyword.get(opts, :inspector_open, false)
+              inspector: init_inspector
             )
 
           {[q], "tab_1", Keyword.get(opts, :active_view, :query_view)}
@@ -293,10 +244,13 @@ defmodule Strata.UI.App do
       selected_table: Keyword.get(opts, :selected_table),
       selected_schema: Keyword.get(opts, :selected_schema),
       datagrid_state: Keyword.get(opts, :datagrid_state),
+      inspector: init_inspector,
       tabs: initial_tabs,
       active_tab_id: initial_active_id,
-      sidebar_nodes: nodes,
-      selected_tree_node_id: first_id
+      sidebar: %Strata.UI.State.SidebarState{
+        nodes: nodes,
+        selected_id: first_id
+      }
     }
 
     struct(base, opts)
@@ -360,10 +314,7 @@ defmodule Strata.UI.App do
      %{
        state
        | window_size: {w, h},
-         drag_anchor: nil,
-         text_selection: nil,
-         selection_screen: nil,
-         selection_bounds: nil
+         selection: %Strata.UI.State.SelectionState{}
      }}
   end
 
@@ -373,52 +324,7 @@ defmodule Strata.UI.App do
 
   def handle_event(%ExRatatui.Event.Key{code: code, modifiers: modifiers}, state) do
     mapped_key = Input.map_ex_ratatui_key(code, modifiers)
-
-    cond do
-      match?(%DataGrid{editing_cell: {_r, _c}}, state.datagrid_state) ->
-        if mapped_key == {:ctrl, "w"} do
-          {:noreply, close_tab(state, state.active_tab_id)}
-        else
-          {:noreply, handle_inline_edit_key(state, mapped_key)}
-        end
-
-      state.filter_bar_open and state.filter_bar_focused ->
-        {:noreply, handle_filter_bar_key(state, mapped_key)}
-
-      state.focus == :sidebar and state.sidebar_filter_active and Enum.empty?(state.modals) ->
-        {:noreply,
-         SidebarHandler.handle_sidebar_filter_key(state, mapped_key, &Grid.load_table_async/3)}
-
-      mapped_key in ["q", "Q"] and state.focus not in [:editor, :ai_panel] and
-          Enum.empty?(state.modals) ->
-        Tabs.handle_quit_request(state)
-
-      match?([%ConnectionModal{focused_field: :test_button} | _], state.modals) and
-          mapped_key in [:enter, :space] ->
-        {:noreply, Modals.test_connection_async(state)}
-
-      match?([%AISettingsModal{focused_field: :test_button} | _], state.modals) and
-          mapped_key in [:enter, :space] ->
-        {:noreply, Modals.test_ai_cli_async(state)}
-
-      mapped_key in [{:ctrl, "enter"}, {:ctrl, "r"}] and Enum.empty?(state.modals) ->
-        if StateHelpers.active_tab_kind(state) == :query do
-          {:noreply, execute_sql_query_async(state)}
-        else
-          {:noreply, refresh_active_table(state)}
-        end
-
-      state.focus == :sidebar and mapped_key in [:enter, :space, " ", "r", "R", :f5] and
-          Enum.empty?(state.modals) ->
-        SidebarHandler.handle_sidebar_action_async(state, mapped_key, &Grid.load_table_async/3)
-
-      state.focus == :sidebar and mapped_key == :right and Enum.empty?(state.modals) ->
-        SidebarHandler.handle_sidebar_right_async(state)
-
-      true ->
-        new_state = Input.handle_key(state, mapped_key)
-        if new_state.quit_requested?, do: {:stop, new_state}, else: {:noreply, new_state}
-    end
+    Input.dispatch_key(state, mapped_key, async: true)
   end
 
   def handle_event(%ExRatatui.Event.Paste{content: text}, state) do
@@ -436,15 +342,13 @@ defmodule Strata.UI.App do
         {:noreply, state, render?: false, pointer: Input.pointer_for_position(state, col, row)}
 
       kind_str in ["down", "click"] and left_button? ->
-        had_sel? = state.text_selection != nil
+        had_sel? = state.selection.text_selection != nil
 
         new_state = %{
           state
-          | drag_anchor: {col, row},
-            text_selection: nil,
-            selection_screen: nil,
-            selection_bounds: nil,
-            update_info: nil
+          | selection: %Strata.UI.State.SelectionState{drag_anchor: {col, row}},
+            update_info: nil,
+            quit_armed?: false
         }
 
         {:noreply, new_state,
@@ -456,7 +360,10 @@ defmodule Strata.UI.App do
         {:noreply, new_state, pointer: Input.pointer_for_position(new_state, col, row)}
 
       kind_str == "up" and left_button? ->
-        new_state = Input.handle_drag_finish(state, col, row)
+        new_state =
+          state
+          |> Map.put(:quit_armed?, false)
+          |> Input.handle_drag_finish(col, row)
 
         if new_state.quit_requested? do
           {:stop, new_state}
@@ -483,16 +390,10 @@ defmodule Strata.UI.App do
               latest_event = Input.drain_scroll_events(event)
 
               base_state =
-                if state.text_selection != nil do
-                  %{
-                    state
-                    | drag_anchor: nil,
-                      text_selection: nil,
-                      selection_screen: nil,
-                      selection_bounds: nil
-                  }
+                if state.selection.text_selection != nil do
+                  %{state | selection: %Strata.UI.State.SelectionState{}, quit_armed?: false}
                 else
-                  state
+                  %{state | quit_armed?: false}
                 end
 
               scrolled_state = Input.handle_mouse(base_state, latest_event)
@@ -518,7 +419,7 @@ defmodule Strata.UI.App do
 
     state =
       if profiles == [] do
-        %{state | sidebar_nodes: Sidebar.load_nodes()}
+        put_in(state.sidebar.nodes, Sidebar.load_nodes())
       else
         SidebarHandler.start_schema_stream_tasks(state, auto_profiles)
       end
@@ -550,7 +451,7 @@ defmodule Strata.UI.App do
 
   def handle_info({:connection_status, profile_id, status}, state) do
     if status == :disconnected and
-         SidebarHandler.idle_connection_node?(state.sidebar_nodes, profile_id) do
+         SidebarHandler.idle_connection_node?(state.sidebar.nodes, profile_id) do
       {:noreply, state, render?: false}
     else
       statuses = Map.put(state.connection_statuses, profile_id, status)
@@ -559,7 +460,8 @@ defmodule Strata.UI.App do
   end
 
   def handle_info(:throbber_tick, state) do
-    if match?(%DataGrid{loading_more: true}, state.datagrid_state) or state.ai_request != nil do
+    if match?(%DataGrid{loading_more: true}, state.datagrid_state) or state.ai.request != nil or
+         get_in(state, [:schema_graph, :loading?]) == true do
       timer = Process.send_after(self(), :throbber_tick, 80)
 
       {:noreply,
@@ -588,11 +490,15 @@ defmodule Strata.UI.App do
       ) do
     {:noreply,
      Grid.handle_table_schema_loaded(state, profile_id, schema, table_name, schema_info),
-     render?: false}
+     render?: state.inspector.open}
   end
 
   def handle_info({:table_schema_loaded, _req_id, _pid, _schema, _tbl, _err}, state) do
     {:noreply, state, render?: false}
+  end
+
+  def handle_info({:schema_graph_loaded, profile_id, res}, state) do
+    {:noreply, SchemaGraph.handle_graph_loaded(state, profile_id, res)}
   end
 
   def handle_info({:structure_view_loaded, req_id, profile_id, schema, table_name, result}, state) do
@@ -679,6 +585,29 @@ defmodule Strata.UI.App do
 
   def handle_info({:query_chunk_loaded, tab_id, req_id, _offset, result}, state) do
     {:noreply, Grid.apply_query_chunk_loaded(state, tab_id, req_id, result)}
+  end
+
+  def handle_info({:debounced_sql_lint, tab_id, ed_ver}, state) do
+    case Enum.find(state.tabs, &(&1.id == tab_id)) do
+      %{editor_version: ^ed_ver, content: sql, profile_id: profile_id} ->
+        table_cols = Strata.DataStore.cached_columns(profile_id)
+
+        diags =
+          Strata.UI.Components.SQLLinter.check(sql || "",
+            sidebar_nodes: state.sidebar.nodes,
+            table_columns: table_cols
+          )
+
+        updated_tabs =
+          Enum.map(state.tabs, fn t ->
+            if t.id == tab_id, do: %{t | diagnostics: diags}, else: t
+          end)
+
+        {:noreply, %{state | tabs: updated_tabs} |> StateHelpers.bump_version(:editor)}
+
+      _ ->
+        {:noreply, state, render?: false}
+    end
   end
 
   def handle_info(_msg, state), do: {:noreply, state, render?: false}

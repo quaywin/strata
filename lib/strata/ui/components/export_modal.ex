@@ -8,6 +8,8 @@ defmodule Strata.UI.Components.ExportModal do
   @export_scopes [:all, :visible]
   @export_fields [:format, :file_path, :scope, :export_button, :cancel_button]
 
+  @behaviour Strata.UI.Modal
+
   defstruct format: :csv,
             file_path: "export.csv",
             scope: :all,
@@ -63,7 +65,7 @@ defmodule Strata.UI.Components.ExportModal do
 
   # Export Format cycling
   def handle_key(%__MODULE__{focused_field: :format} = modal, key)
-      when key in [:right, :space, :enter] do
+      when key in [:right, :space, " ", :enter] do
     idx = Enum.find_index(@export_formats, &(&1 == modal.format)) || 0
     next_fmt = Enum.at(@export_formats, rem(idx + 1, length(@export_formats)))
     apply_dropdown_selection(modal, :format, next_fmt)
@@ -80,7 +82,7 @@ defmodule Strata.UI.Components.ExportModal do
 
   # Export Scope toggle
   def handle_key(%__MODULE__{focused_field: :scope} = modal, key)
-      when key in [:space, :enter, :right, :left] do
+      when key in [:space, " ", :enter, :right, :left] do
     next_scope = if modal.scope == :all, do: :visible, else: :all
     apply_dropdown_selection(modal, :scope, next_scope)
   end
@@ -97,12 +99,12 @@ defmodule Strata.UI.Components.ExportModal do
 
   # Action buttons & quick submit
   def handle_key(%__MODULE__{focused_field: :export_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:apply, {:export, modal.format, modal.file_path, modal.scope}, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :cancel_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:cancel, modal}
   end
 
@@ -214,6 +216,7 @@ defmodule Strata.UI.Components.ExportModal do
   @doc """
   Renders structured map representation of the export modal for TUI rendering.
   """
+  @impl Strata.UI.Modal
   def render(%__MODULE__{} = modal, area) do
     path_display =
       display_with_cursor(
@@ -250,13 +253,14 @@ defmodule Strata.UI.Components.ExportModal do
       fields: fields,
       status: modal.status,
       status_message:
-        modal.status_message || "Tips: Enter Dropdown · ←/→ Cycle · Ctrl+V Paste · Enter Export"
+        modal.status_message || "Tips: enter dropdown · ←/→ cycle · ctrl+v paste · enter export"
     }
   end
 
   @doc """
   Returns dropdown options `[%{value, label, selected?}]` for a `:select` field.
   """
+  @impl Strata.UI.Modal
   @spec dropdown_options(t(), atom()) :: [map()]
   def dropdown_options(%__MODULE__{} = modal, :format) do
     Enum.map(@export_formats, fn fmt ->
@@ -277,6 +281,7 @@ defmodule Strata.UI.Components.ExportModal do
   @doc """
   Applies a chosen dropdown value to a `:select` field.
   """
+  @impl Strata.UI.Modal
   @spec apply_dropdown_selection(t(), atom(), term()) :: t()
   def apply_dropdown_selection(%__MODULE__{} = modal, :format, fmt)
       when fmt in @export_formats do
@@ -351,5 +356,10 @@ defmodule Strata.UI.Components.ExportModal do
   defp format_sql_value(val) do
     str = to_string(val)
     "'" <> String.replace(str, "'", "''") <> "'"
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{status_message: status_message}, {_w, h}) do
+    Strata.UI.Modal.dynamic_dims(74, 18, 3, status_message, h)
   end
 end

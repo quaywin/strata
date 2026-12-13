@@ -16,6 +16,8 @@ defmodule Strata.UI.Components.AISettingsModal do
     :cancel_button
   ]
 
+  @behaviour Strata.UI.Modal
+
   defstruct provider: :claude,
             model: "",
             context_scope: :focused_and_related,
@@ -86,7 +88,7 @@ defmodule Strata.UI.Components.AISettingsModal do
 
   # Provider cycling
   def handle_key(%__MODULE__{focused_field: :provider} = modal, key)
-      when key in [:right, :left, :space, :enter] do
+      when key in [:right, :left, :space, " ", :enter] do
     providers = AISettings.providers()
     idx = Enum.find_index(providers, &(&1 == modal.provider)) || 0
     delta = if key == :left, do: -1, else: 1
@@ -96,7 +98,7 @@ defmodule Strata.UI.Components.AISettingsModal do
 
   # Context scope cycling
   def handle_key(%__MODULE__{focused_field: :context_scope} = modal, key)
-      when key in [:right, :left, :space, :enter] do
+      when key in [:right, :left, :space, " ", :enter] do
     next_scope =
       if modal.context_scope == :focused_and_related,
         do: :focused_only,
@@ -107,12 +109,12 @@ defmodule Strata.UI.Components.AISettingsModal do
 
   # Keep conversation toggle
   def handle_key(%__MODULE__{focused_field: :keep_conversation} = modal, key)
-      when key in [:right, :left, :space, :enter] do
+      when key in [:right, :left, :space, " ", :enter] do
     apply_dropdown_selection(modal, :keep_conversation, not (modal.keep_conversation != false))
   end
 
   # Save shortcut & buttons
-  def handle_key(%__MODULE__{} = modal, key) when key in [{:ctrl, "s"}, {:ctrl, "S"}] do
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "s"}) do
     {:save, modal}
   end
 
@@ -127,17 +129,17 @@ defmodule Strata.UI.Components.AISettingsModal do
   end
 
   def handle_key(%__MODULE__{focused_field: :save_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:save, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :cancel_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:cancel, modal}
   end
 
   def handle_key(%__MODULE__{focused_field: :test_button} = modal, key)
-      when key in [:enter, :space] do
+      when key in [:enter, :space, " "] do
     {:test, modal}
   end
 
@@ -168,6 +170,7 @@ defmodule Strata.UI.Components.AISettingsModal do
   @doc """
   Renders structured map representation of the modal for `Renderer`.
   """
+  @impl Strata.UI.Modal
   @spec render(t(), map()) :: map()
   def render(%__MODULE__{} = modal, area) do
     model_display =
@@ -198,8 +201,8 @@ defmodule Strata.UI.Components.AISettingsModal do
         type: :select
       },
       %{label: "[⚡ Test AI CLI]", key: :test_button, type: :button},
-      %{label: "[ Save (Ctrl+S) ]", key: :save_button, type: :button},
-      %{label: "[ Cancel (Esc) ]", key: :cancel_button, type: :button}
+      %{label: "[ Save (ctrl+s) ]", key: :save_button, type: :button},
+      %{label: "[ Cancel (esc) ]", key: :cancel_button, type: :button}
     ]
 
     %{
@@ -215,6 +218,7 @@ defmodule Strata.UI.Components.AISettingsModal do
   @doc """
   Returns dropdown options `[%{value, label, selected?}]` for a `:select` field.
   """
+  @impl Strata.UI.Modal
   @spec dropdown_options(t(), atom()) :: [map()]
   def dropdown_options(%__MODULE__{} = modal, :provider) do
     Enum.map(AISettings.providers(), fn p ->
@@ -246,6 +250,7 @@ defmodule Strata.UI.Components.AISettingsModal do
   @doc """
   Applies a chosen dropdown value to a `:select` field.
   """
+  @impl Strata.UI.Modal
   @spec apply_dropdown_selection(t(), atom(), term()) :: t()
   def apply_dropdown_selection(%__MODULE__{} = modal, :provider, provider) do
     if provider in AISettings.providers() do
@@ -271,5 +276,10 @@ defmodule Strata.UI.Components.AISettingsModal do
     idx = Enum.find_index(@fields, &(&1 == current)) || 0
     cnt = length(@fields)
     Enum.at(@fields, rem(idx + delta + cnt, cnt))
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{status_message: status_message}, {_w, h}) do
+    Strata.UI.Modal.dynamic_dims(74, 18, 4, status_message, h)
   end
 end

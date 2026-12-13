@@ -299,12 +299,13 @@ defmodule Strata.LiveBridge do
       true ->
         filtered_app =
           app
-          |> Map.merge(%{
-            filter_bar_open: true,
-            filter_bar_focused: false,
-            filter_bar_col: col,
-            filter_bar_op: op,
-            filter_bar_text: text
+          |> put_in([Access.key(:filter_bar)], %{
+            app.filter_bar
+            | open: true,
+              focused: false,
+              col: col,
+              op: op,
+              text: text
           })
           |> FilterBar.apply_smart_filter()
 
@@ -421,7 +422,7 @@ defmodule Strata.LiveBridge do
         else
           %{
             app
-            | status_message: "✨ Agent updated SQL editor (#{length(lines)} lines · Ctrl+Z undo)"
+            | status_message: "✨ Agent updated SQL editor (#{length(lines)} lines · ctrl+z undo)"
           }
         end
 

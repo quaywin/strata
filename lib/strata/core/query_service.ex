@@ -41,7 +41,7 @@ defmodule Strata.Core.QueryService do
         {:ok, %{columns: cols, rows: rows} = result_map} ->
           has_more? = Map.get(result_map, :has_more, false)
 
-          if is_binary(tab_id) and :ets.info(:strata_data_store) != :undefined do
+          if is_binary(tab_id) and DataStore.available?() do
             DataStore.put_tab_grid(tab_id, cols, rows)
           end
 

@@ -18,7 +18,7 @@ defmodule Strata.UI.Handlers.ModalActions do
     UpdateModal
   }
 
-  alias Strata.UI.Handlers.{AI, FilterBar, Grid, Inspector, Tabs}
+  alias Strata.UI.Handlers.{AI, FilterBar, Grid, Inspector, SchemaGraph, Tabs}
   alias Strata.UI.Handlers.Sidebar, as: SidebarHandler
   alias Strata.UI.StateHelpers
 
@@ -29,7 +29,8 @@ defmodule Strata.UI.Handlers.ModalActions do
     modal =
       ActionsModal.new(grid, app.active_view,
         focus: app.focus,
-        inspector_open: app.inspector_open,
+        inspector_open: app.inspector.open,
+        has_jump_back: (app.jump_history || []) != [],
         update_info: app.update_info
       )
 
@@ -357,7 +358,8 @@ defmodule Strata.UI.Handlers.ModalActions do
             %{
               next_state
               | update_info: nil,
-                status_message: "✅ Updated to v#{result.version} — quit [q] and restart strata"
+                status_message:
+                  "✅ Updated to v#{result.version} — quit (ctrl+q / q×2) and restart strata"
             }
 
           _ ->
@@ -378,21 +380,19 @@ defmodule Strata.UI.Handlers.ModalActions do
         Grid.commit_staged_changes(app)
 
       :revert_changes ->
-        %{
-          app
-          | datagrid_state: DataGrid.revert_staged_changes(grid),
-            status_message: "Reverted all staged changes"
-        }
+        app
+        |> StateHelpers.put_active_grid(DataGrid.revert_staged_changes(grid))
+        |> Map.put(:status_message, "Reverted all staged changes")
 
       :edit_cell ->
         Grid.start_inline_edit(app)
 
       :insert_row ->
-        %{app | datagrid_state: DataGrid.insert_blank_row(grid)}
+        StateHelpers.put_active_grid(app, DataGrid.insert_blank_row(grid))
 
       :delete_row ->
         {r, _c} = grid.selected_cell
-        %{app | datagrid_state: DataGrid.toggle_delete_row(grid, r)}
+        StateHelpers.put_active_grid(app, DataGrid.toggle_delete_row(grid, r))
 
       :sort_col ->
         if grid.mode == :selecting do
@@ -411,10 +411,12 @@ defmodule Strata.UI.Handlers.ModalActions do
         msg =
           if next_mode == :selecting,
             do:
-              "SELECT MODE: ↑/↓/←/→ move · [e] edit · [i] insert · [d] delete · [c] copy · [Esc] exit",
-            else: "BROWSING MODE: Press [v] or click cell for Select Mode · [?] Actions"
+              "SELECT MODE: ↑/↓/←/→ move · [e] edit · [i] insert · [d] delete · [c] copy · [y] row · [esc] exit",
+            else: "BROWSING MODE: Press [v] or click cell for Select Mode · [?] actions"
 
-        %{app | datagrid_state: %{grid | mode: next_mode}, status_message: msg}
+        app
+        |> StateHelpers.put_active_grid(%{grid | mode: next_mode})
+        |> Map.put(:status_message, msg)
 
       :sidebar_add_conn ->
         StateHelpers.push_modal(app, ConnectionModal.new())
@@ -441,7 +443,11 @@ defmodule Strata.UI.Handlers.ModalActions do
         Sidebar.handle_key(app, "c")
 
       :run_query ->
-        Grid.execute_sql_query(app)
+        if Map.get(app, :terminal, false) do
+          Grid.execute_sql_query_async(app)
+        else
+          Grid.execute_sql_query(app)
+        end
 
       :explain_query ->
         Grid.explain_active_sql(app)
@@ -460,12 +466,29 @@ defmodule Strata.UI.Handlers.ModalActions do
 
       :redo_edit ->
         SQLEditor.handle_key(%{app | focus: :editor}, {:alt, "z"})
+        |> StateHelpers.save_workspace_async()
 
       :trigger_autocomplete ->
         SQLEditor.handle_key(%{app | focus: :editor}, {:ctrl, "space"})
 
       :clear_editor ->
-        SQLEditor.handle_key(%{app | focus: :editor}, {:ctrl, "k"})
+        SQLEditor.handle_key(%{app | focus: :editor}, {:alt, "k"})
+        |> StateHelpers.save_workspace_async()
+
+      :graph_open_table ->
+        SchemaGraph.handle_key(app, :enter)
+
+      :graph_toggle_edges ->
+        SchemaGraph.handle_key(app, "e")
+
+      :graph_filter ->
+        SchemaGraph.handle_key(app, "/")
+
+      :graph_refresh ->
+        SchemaGraph.handle_key(app, "r")
+
+      :ai_reset ->
+        AI.handle_ai_panel_key(app, {:ctrl, "l"})
 
       :focus_grid ->
         Tabs.set_focus(app, :datagrid)
@@ -476,8 +499,14 @@ defmodule Strata.UI.Handlers.ModalActions do
       :switch_query_view ->
         Tabs.switch_view(app, :query_view)
 
+      :switch_graph_view ->
+        SchemaGraph.open_schema_graph(app)
+
+      :open_schema_graph ->
+        SchemaGraph.open_schema_graph(app)
+
       :cycle_inspector_format ->
-        opened = if app.inspector_open, do: app, else: Inspector.open_inspector(app)
+        opened = if app.inspector.open, do: app, else: Inspector.open_inspector(app)
         Inspector.cycle_inspector_format(opened)
 
       :toggle_structure ->
@@ -485,6 +514,12 @@ defmodule Strata.UI.Handlers.ModalActions do
 
       :open_in_sql ->
         Tabs.open_table_in_sql_editor(app, &FilterBar.collapse_transient_filter_bar/1)
+
+      :jump_foreign_key ->
+        Grid.jump_to_foreign_key(app)
+
+      :jump_back_fk ->
+        Grid.jump_back_from_fk(app)
 
       :filter_table ->
         FilterBar.open_filter_bar(app)
@@ -510,11 +545,17 @@ defmodule Strata.UI.Handlers.ModalActions do
       :copy_row ->
         key_dispatch_fn.(
           %{app | focus: :datagrid, datagrid_state: %{grid | mode: :selecting}},
-          "Y"
+          "y"
         )
 
       :refresh ->
-        Grid.refresh_active_table(app)
+        if StateHelpers.active_tab_kind(app) == :query do
+          if Map.get(app, :terminal, false),
+            do: Grid.execute_sql_query_async(app),
+            else: Grid.execute_sql_query(app)
+        else
+          Grid.refresh_active_table(app)
+        end
 
       :new_sql_tab ->
         Tabs.request_new_sql_tab(app)

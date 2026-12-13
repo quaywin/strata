@@ -5,65 +5,14 @@ defmodule Strata.UI.Renderer.Modals do
 
   alias ExRatatui.Style
   alias ExRatatui.Text.{Line, Span}
+  alias Strata.UI.Modal
   alias Strata.UI.Renderer.Layout
 
   @doc """
   Computes the modal rect for the top active modal based on its type.
   """
   def modal_area_for(%{modals: [top | _]}, window_size) do
-    dims =
-      cond do
-        match?(%Strata.UI.Components.ActionsModal{}, top) ->
-          {64, max(10, min(22, length(top.items) + 4))}
-
-        match?(%Strata.UI.Components.SQLTabPickerModal{}, top) ->
-          item_cnt = length(Strata.UI.Components.SQLTabPickerModal.visible_items(top))
-          {80, max(10, min(22, item_cnt + 4))}
-
-        match?(%Strata.UI.Components.QueryHistoryModal{}, top) ->
-          item_cnt = length(Strata.UI.Components.QueryHistoryModal.visible_items(top))
-          {84, max(12, min(24, item_cnt + 4))}
-
-        match?(%Strata.UI.Components.FanoutPickerModal{}, top) ->
-          item_cnt = length(Strata.UI.Components.FanoutPickerModal.visible_items(top))
-          {80, max(10, min(22, item_cnt + 4))}
-
-        match?(%Strata.UI.Components.SaveBookmarkModal{}, top) ->
-          dynamic_modal_dims(74, 12, 3, top.status_message, elem(window_size, 1))
-
-        match?(%Strata.UI.Components.ExportModal{}, top) ->
-          dynamic_modal_dims(74, 18, 3, top.status_message, elem(window_size, 1))
-
-        match?(%Strata.UI.Components.ConnectionModal{}, top) ->
-          input_count =
-            Enum.count(
-              Strata.UI.Components.ConnectionModal.visible_fields(top),
-              &(&1 not in [:test_button, :save_button, :cancel_button])
-            )
-
-          base_h =
-            if top.ssh_mode == :manual and top.driver != :sqlite,
-              do: max(22, input_count + 4),
-              else: 22
-
-          dynamic_modal_dims(72, base_h, input_count, top.status_message, elem(window_size, 1))
-
-        match?(%Strata.UI.Components.AISettingsModal{}, top) ->
-          dynamic_modal_dims(74, 18, 4, top.status_message, elem(window_size, 1))
-
-        match?(%Strata.UI.Components.UpdateModal{}, top) ->
-          dynamic_modal_dims(76, 18, 5, top.status_message, elem(window_size, 1))
-
-        match?(%Strata.UI.Components.ConfirmModal{}, top) ->
-          dynamic_modal_dims(72, 12, 2, top.status_message, elem(window_size, 1))
-
-        match?(%{type: :confirm_delete_connection}, top) ->
-          {54, 9}
-
-        true ->
-          {64, 18}
-      end
-
+    dims = Modal.dims_for(top, window_size)
     Layout.modal_layout(window_size, dims)
   end
 
@@ -74,130 +23,32 @@ defmodule Strata.UI.Renderer.Modals do
   """
   def render_with_meta(app, window_size) do
     case app.modals do
-      [%Strata.UI.Components.ActionsModal{} = actions_modal | _] ->
-        modal_area = modal_area_for(app, window_size)
-        m_rect = Layout.to_rect(modal_area)
-        clear_widget = %ExRatatui.Widgets.Clear{}
-
-        list_items =
-          Enum.map(actions_modal.items, fn item ->
-            "#{String.pad_trailing(item.label, 42)} [#{item.shortcut}]"
-          end)
-
-        list_widget = %ExRatatui.Widgets.List{
-          items: list_items,
-          selected: actions_modal.selected_index,
-          highlight_symbol: "▸ ",
-          highlight_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]},
-          block: %ExRatatui.Widgets.Block{
-            title: " ⚡ Actions Menu (↑/↓ · Enter run · Esc close) ",
-            borders: [:all],
-            border_type: :rounded,
-            border_style: %Style{fg: :cyan}
-          }
-        }
-
-        {[{clear_widget, m_rect}, {list_widget, m_rect}], []}
-
-      [%Strata.UI.Components.SQLTabPickerModal{} = picker | _] ->
-        modal_area = modal_area_for(app, window_size)
-        m_rect = Layout.to_rect(modal_area)
-        clear_widget = %ExRatatui.Widgets.Clear{}
-        items = Strata.UI.Components.SQLTabPickerModal.visible_items(picker)
-        list_items = Enum.map(items, & &1.label)
-        sel_idx = min(picker.selected_index, max(0, length(list_items) - 1))
-
-        filter_part =
-          if String.trim(picker.filter || "") != "",
-            do: " [Filter: #{picker.filter}]",
-            else: ""
-
-        title =
-          " ✨ SQL Tabs#{filter_part} (↑/↓ · Enter Open · Ctrl+D Remove · Type Search · Esc) "
-
-        list_widget = %ExRatatui.Widgets.List{
-          items: list_items,
-          selected: sel_idx,
-          highlight_symbol: "▸ ",
-          highlight_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]},
-          block: %ExRatatui.Widgets.Block{
-            title: title,
-            borders: [:all],
-            border_type: :rounded,
-            border_style: %Style{fg: :cyan}
-          }
-        }
-
-        {[{clear_widget, m_rect}, {list_widget, m_rect}], []}
-
-      [%Strata.UI.Components.QueryHistoryModal{} = history | _] ->
-        modal_area = modal_area_for(app, window_size)
-        m_rect = Layout.to_rect(modal_area)
-        clear_widget = %ExRatatui.Widgets.Clear{}
-        items = Strata.UI.Components.QueryHistoryModal.visible_items(history)
-
-        list_items =
-          if items == [] do
-            ["(No matching query history or saved queries)"]
-          else
-            Enum.map(items, & &1.label)
-          end
-
-        sel_idx = min(history.selected_index, max(0, length(list_items) - 1))
-        tab_tag = if history.mode == :saved, do: "Saved ★", else: "All History"
-
-        filter_part =
-          if String.trim(history.filter || "") != "",
-            do: " [Filter: #{history.filter}]",
-            else: ""
-
-        title =
-          " 📜 Queries (#{tab_tag})#{filter_part} (Tab mode · Ctrl+S ★ · Ctrl+D Del · Enter Open · Esc) "
-
-        list_widget = %ExRatatui.Widgets.List{
-          items: list_items,
-          selected: sel_idx,
-          highlight_symbol: "▸ ",
-          highlight_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]},
-          block: %ExRatatui.Widgets.Block{
-            title: title,
-            borders: [:all],
-            border_type: :rounded,
-            border_style: %Style{fg: :cyan}
-          }
-        }
-
-        {[{clear_widget, m_rect}, {list_widget, m_rect}], []}
-
-      [%Strata.UI.Components.FanoutPickerModal{} = fanout | _] ->
-        modal_area = modal_area_for(app, window_size)
-        m_rect = Layout.to_rect(modal_area)
-        clear_widget = %ExRatatui.Widgets.Clear{}
-        items = Strata.UI.Components.FanoutPickerModal.visible_items(fanout)
-        list_items = Enum.map(items, & &1.label)
-        sel_idx = min(fanout.selected_index, max(0, length(list_items) - 1))
-        sel_cnt = MapSet.size(fanout.selected_ids)
-
-        title =
-          " 🌐 Fan-out Targets (#{sel_cnt}/#{length(items)} · Space toggle · a all · Enter Run · Esc) "
-
-        list_widget = %ExRatatui.Widgets.List{
-          items: list_items,
-          selected: sel_idx,
-          highlight_symbol: "▸ ",
-          highlight_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]},
-          block: %ExRatatui.Widgets.Block{
-            title: title,
-            borders: [:all],
-            border_type: :rounded,
-            border_style: %Style{fg: :cyan}
-          }
-        }
-
-        {[{clear_widget, m_rect}, {list_widget, m_rect}], []}
-
       [top | _] ->
-        render_structured_or_content_modal(app, top, window_size)
+        case Modal.list_spec(top) do
+          %{title: title, labels: labels, selected_index: sel_idx} ->
+            modal_area = modal_area_for(app, window_size)
+            m_rect = Layout.to_rect(modal_area)
+            clear_widget = %ExRatatui.Widgets.Clear{}
+            bounded_idx = min(sel_idx, max(0, length(labels) - 1))
+
+            list_widget = %ExRatatui.Widgets.List{
+              items: labels,
+              selected: bounded_idx,
+              highlight_symbol: "▸ ",
+              highlight_style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]},
+              block: %ExRatatui.Widgets.Block{
+                title: title,
+                borders: [:all],
+                border_type: :rounded,
+                border_style: %Style{fg: :cyan}
+              }
+            }
+
+            {[{clear_widget, m_rect}, {list_widget, m_rect}], []}
+
+          nil ->
+            render_structured_or_content_modal(app, top, window_size)
+        end
 
       [] ->
         {[], []}
@@ -477,7 +328,7 @@ defmodule Strata.UI.Renderer.Modals do
               " #{field_label} (#{idx + 1}/#{length(items)}) "
 
             rect.width >= 36 ->
-              " #{field_label} (↑/↓ · Enter · Esc) "
+              " #{field_label} (↑/↓ · enter · esc) "
 
             true ->
               " #{field_label} "
@@ -507,27 +358,16 @@ defmodule Strata.UI.Renderer.Modals do
   Returns structured render metadata (`title`, `fields`, `focused_field`, etc.) for a modal.
   """
   def modal_rendered_info(top, modal_area) do
-    case top do
-      %Strata.UI.Components.ConnectionModal{} = conn_modal ->
-        Strata.UI.Components.ConnectionModal.render(conn_modal, modal_area)
+    cond do
+      is_struct(top) and Code.ensure_loaded?(top.__struct__) and
+          function_exported?(top.__struct__, :render, 2) ->
+        top.__struct__.render(top, modal_area)
 
-      %Strata.UI.Components.ExportModal{} = export_modal ->
-        Strata.UI.Components.ExportModal.render(export_modal, modal_area)
+      is_map(top) ->
+        top
 
-      %Strata.UI.Components.AISettingsModal{} = ai_settings_modal ->
-        Strata.UI.Components.AISettingsModal.render(ai_settings_modal, modal_area)
-
-      %Strata.UI.Components.UpdateModal{} = update_modal ->
-        Strata.UI.Components.UpdateModal.render(update_modal, modal_area)
-
-      %Strata.UI.Components.ConfirmModal{} = confirm_modal ->
-        Strata.UI.Components.ConfirmModal.render(confirm_modal, modal_area)
-
-      map when is_map(map) ->
-        map
-
-      other ->
-        %{title: "Modal", content: inspect(other)}
+      true ->
+        %{title: "Modal", content: inspect(top)}
     end
   end
 
@@ -582,7 +422,7 @@ defmodule Strata.UI.Renderer.Modals do
 
     hint_spans =
       case type do
-        :select -> [Span.new(" ▾  Enter/←/→", style: %Style{fg: :dark_gray})]
+        :select -> [Span.new(" ▾  enter/←/→", style: %Style{fg: :dark_gray})]
         :toggle -> [Span.new("  ←/→", style: %Style{fg: :dark_gray})]
         _ -> []
       end
@@ -657,18 +497,7 @@ defmodule Strata.UI.Renderer.Modals do
     end
   end
 
-  defp dynamic_modal_dims(w, base_h, input_count, status_message, max_wh) do
-    status_count = length(wrapped_status_lines(status_message, modal_status_width(w)))
-    needed_h = if status_count > 0, do: input_count + 5 + status_count, else: base_h
-    {w, max(base_h, min(max_wh, min(30, needed_h)))}
-  end
+  defp modal_status_width(modal_w), do: Modal.status_width(modal_w)
 
-  defp modal_status_width(modal_w), do: max(12, modal_w - 7)
-
-  defp wrapped_status_lines(nil, _max_w), do: []
-  defp wrapped_status_lines("", _max_w), do: []
-
-  defp wrapped_status_lines(msg, max_w) when is_binary(msg) do
-    Strata.Formatter.wrap_words(msg, max_w)
-  end
+  defp wrapped_status_lines(msg, max_w), do: Modal.wrapped_status_lines(msg, max_w)
 end

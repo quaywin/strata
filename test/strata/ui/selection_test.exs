@@ -38,8 +38,8 @@ defmodule Strata.UI.SelectionTest do
       {:noreply, s2, _} =
         App.handle_event(%Mouse{kind: "drag", button: "left", x: end_x, y: end_y}, s1)
 
-      assert s2.text_selection == {{start_x, start_y}, {end_x, end_y}}
-      assert s2.selection_screen != nil
+      assert s2.selection.text_selection == {{start_x, start_y}, {end_x, end_y}}
+      assert s2.selection.screen != nil
 
       # Verify render draws cyan highlight overlay and passes CellSession draw cleanly
       widgets = Renderer.render(s2)
@@ -64,8 +64,8 @@ defmodule Strata.UI.SelectionTest do
       {:noreply, s3, _} =
         App.handle_event(%Mouse{kind: "up", button: "left", x: end_x, y: end_y}, s2)
 
-      assert s3.text_selection == nil
-      assert s3.selection_screen == nil
+      assert s3.selection.text_selection == nil
+      assert s3.selection.screen == nil
       assert s3.status_message =~ "Copied selection"
 
       {:ok, copied} = Clipboard.paste()
@@ -162,8 +162,7 @@ defmodule Strata.UI.SelectionTest do
           active_view: :table_view,
           focus: :datagrid,
           datagrid_state: grid,
-          sidebar_nodes: sidebar_nodes,
-          selected_tree_node_id: "t1"
+          sidebar: %Strata.UI.State.SidebarState{nodes: sidebar_nodes, selected_id: "t1"}
         )
         |> App.open_inspector()
 
@@ -177,9 +176,11 @@ defmodule Strata.UI.SelectionTest do
 
         app_sel = %{
           app
-          | text_selection: {{ax, ay}, {cx, cy}},
-            selection_screen: screen,
-            selection_bounds: bounds
+          | selection: %Strata.UI.State.SelectionState{
+              text_selection: {{ax, ay}, {cx, cy}},
+              screen: screen,
+              bounds: bounds
+            }
         }
 
         base_cells = render_cell_map(app, 120, 30)
@@ -312,8 +313,7 @@ defmodule Strata.UI.SelectionTest do
           window_size: {120, 30},
           active_view: :table_view,
           focus: :sidebar,
-          sidebar_nodes: sidebar_nodes,
-          selected_tree_node_id: "conn_1"
+          sidebar: %Strata.UI.State.SidebarState{nodes: sidebar_nodes, selected_id: "conn_1"}
         )
 
       sb = Renderer.layout({120, 30}, :table_view).sidebar
@@ -327,7 +327,7 @@ defmodule Strata.UI.SelectionTest do
       {:noreply, sb3, _} =
         App.handle_event(%Mouse{kind: "up", button: "left", x: sb.x + 20, y: sb.y + 1}, sb2)
 
-      assert hd(sb3.sidebar_nodes).expanded? == true
+      assert hd(sb3.sidebar.nodes).expanded? == true
       assert {:ok, sb_copied} = Clipboard.paste()
       assert sb_copied =~ "prod-db"
 
@@ -338,7 +338,7 @@ defmodule Strata.UI.SelectionTest do
       {:noreply, c2, _} =
         App.handle_event(%Mouse{kind: "up", button: "left", x: sb.x + 2, y: sb.y + 1}, c1)
 
-      assert hd(c2.sidebar_nodes).expanded? == false
+      assert hd(c2.sidebar.nodes).expanded? == false
 
       grid =
         DataGrid.new(["id", "name"], [[1, "Alice"], [2, "Bob"]],
@@ -392,9 +392,9 @@ defmodule Strata.UI.SelectionTest do
           r2
         )
 
-      assert r1.drag_anchor == nil
-      assert r2.text_selection == nil
-      assert r3.text_selection == nil
+      assert r1.selection.drag_anchor == nil
+      assert r2.selection.text_selection == nil
+      assert r3.selection.text_selection == nil
     end
 
     test "SQL Editor bounds exclude top border, shrink back to 1 char, and Resize clears selection" do
@@ -419,15 +419,15 @@ defmodule Strata.UI.SelectionTest do
       {:noreply, s3, _} =
         App.handle_event(%Mouse{kind: "drag", button: "left", x: ed.x + 7, y: ed.y + 1}, s2)
 
-      assert s3.text_selection == {anchor, anchor}
+      assert s3.selection.text_selection == {anchor, anchor}
 
       # Resize updates window_size and clears active selection state
       {:noreply, resized} = App.handle_event(%ExRatatui.Event.Resize{width: 100, height: 25}, s3)
       assert resized.window_size == {100, 25}
-      assert resized.drag_anchor == nil
-      assert resized.text_selection == nil
-      assert resized.selection_screen == nil
-      assert resized.selection_bounds == nil
+      assert resized.selection.drag_anchor == nil
+      assert resized.selection.text_selection == nil
+      assert resized.selection.screen == nil
+      assert resized.selection.bounds == nil
 
       # Releasing after shrinking copies single character "S"
       {:noreply, _s4, _} =

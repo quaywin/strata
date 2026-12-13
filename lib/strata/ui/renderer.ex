@@ -6,8 +6,10 @@ defmodule Strata.UI.Renderer do
 
   alias ExRatatui.Style
   alias ExRatatui.Text.{Line, Span}
-  alias Strata.UI.Components.{AIChatPanel, Footer, Sidebar}
+  alias Strata.UI.Components.{AIChatPanel, Footer}
   alias Strata.UI.Renderer.{DataGrid, Editor, FilterBar, Inspector, Layout, Modals}
+  alias Strata.UI.Renderer.SchemaGraph, as: SchemaGraphRenderer
+  alias Strata.UI.Renderer.Sidebar, as: SidebarRenderer
 
   @type rect :: Layout.rect()
 
@@ -57,8 +59,17 @@ defmodule Strata.UI.Renderer do
     header_item = render_header(app, areas.header)
     sidebar_item = render_sidebar(app, areas.sidebar)
     tabs_item = render_tab_bar(app, areas.tabs)
-    {editor_item, editor_regions} = Editor.render_with_meta(app, areas.editor)
-    {datagrid_item, datagrid_regions} = DataGrid.render_with_meta(app, areas.datagrid)
+
+    {main_pane_items, editor_regions, datagrid_regions} =
+      case Map.get(areas, :graph) do
+        %{} = graph_area ->
+          {SchemaGraphRenderer.render(app, graph_area), [], []}
+
+        nil ->
+          {ed_item, ed_reg} = Editor.render_with_meta(app, areas.editor)
+          {dg_item, dg_reg} = DataGrid.render_with_meta(app, areas.datagrid)
+          {[ed_item, dg_item], ed_reg, dg_reg}
+      end
 
     ai_panel_items =
       case Map.get(areas, :ai_panel) do
@@ -75,9 +86,8 @@ defmodule Strata.UI.Renderer do
     {modal_items, modal_regions} = Modals.render_with_meta(app, app.window_size)
 
     selection_items =
-      case {Map.get(app, :text_selection), Map.get(app, :selection_screen),
-            Map.get(app, :selection_bounds)} do
-        {{anchor, current}, %{} = screen, %{} = bounds} ->
+      case Map.get(app, :selection) do
+        %{text_selection: {anchor, current}, screen: %{} = screen, bounds: %{} = bounds} ->
           Strata.UI.Selection.render_overlays(screen, anchor, current, bounds)
 
         _ ->
@@ -86,7 +96,8 @@ defmodule Strata.UI.Renderer do
 
     widgets =
       List.flatten(
-        [header_item, sidebar_item, tabs_item, editor_item, datagrid_item] ++
+        [header_item, sidebar_item, tabs_item] ++
+          main_pane_items ++
           ai_panel_items ++ [footer_item] ++ modal_items ++ selection_items
       )
 
@@ -187,7 +198,7 @@ defmodule Strata.UI.Renderer do
   end
 
   defp render_sidebar(app, area) do
-    sidebar_vp = Sidebar.render_viewport(app, area)
+    sidebar_vp = SidebarRenderer.render_viewport(app, area)
     fg = if app.focus == :sidebar, do: :yellow, else: :cyan
 
     viewport_h = sidebar_vp.viewport_h
@@ -196,7 +207,8 @@ defmodule Strata.UI.Renderer do
     global_selected = sidebar_vp.selected_index
 
     local_selected =
-      if global_selected >= clamped_offset and global_selected < clamped_offset + viewport_h do
+      if sidebar_vp.styled_items != [] and global_selected >= clamped_offset and
+           global_selected < clamped_offset + viewport_h do
         global_selected - clamped_offset
       else
         nil

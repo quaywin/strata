@@ -3,125 +3,21 @@ defmodule Strata.UI.Components.Sidebar do
   Sidebar component rendering connections and database schemas in a collapsible Tree View.
   """
 
-  @doc """
-  Loads connection profiles from ConfigStore and builds lightweight initial tree nodes
-  without blocking on network/DB I/O. Pass `live: true` to fetch live schemas synchronously.
-  """
-  def load_nodes(opts \\ []) do
-    profiles =
-      try do
-        Strata.ConfigStore.list_profiles()
-      catch
-        _, _ -> []
-      end
+  alias Strata.UI.Components.Sidebar.Queries
+  alias Strata.UI.Handlers.{Grid, SchemaGraph, Tabs}
+  alias Strata.UI.Handlers.Sidebar, as: SidebarHandler
+  alias Strata.UI.StateHelpers
 
-    if profiles == [] do
-      [
-        %{
-          id: "no_conn_prompt",
-          label: "(No connections configured)",
-          type: :connection,
-          expanded?: true,
-          children: [
-            %{
-              id: "add_conn_hint",
-              label: "Press [a] to Add Connection",
-              type: :schema,
-              expanded?: false,
-              children: []
-            }
-          ]
-        }
-      ]
-    else
-      if Keyword.get(opts, :live, false) do
-        fetch_all_tree_nodes(profiles)
-      else
-        Enum.map(profiles, &idle_node/1)
-      end
-    end
-  end
+  defdelegate load_nodes(opts \\ []), to: Queries
+  defdelegate idle_node(profile), to: Queries
+  defdelegate loading_node(profile, opts \\ []), to: Queries
+  defdelegate fetch_all_tree_nodes(profiles \\ nil), to: Queries
+  defdelegate qualify_table(driver, table_name, schema), to: Queries
 
-  @doc """
-  Builds an unconnected/idle sidebar node for `profile` without opening any DB or SSH connection.
-  """
-  def idle_node(profile) do
-    %{
-      id: profile.id,
-      label: Strata.SchemaInspector.connection_label(profile),
-      type: :connection,
-      expanded?: false,
-      children: [
-        %{
-          id: "#{profile.id}_idle",
-          label: "Not connected (Enter to connect)",
-          type: :schema,
-          expanded?: false,
-          children: []
-        }
-      ]
-    }
-  end
+  defdelegate fetch_table_chunk(profile, table_name, offset, limit \\ 100, opts \\ []),
+    to: Queries
 
-  @doc """
-  Builds a loading placeholder sidebar node while connecting and inspecting schema for `profile`.
-  """
-  def loading_node(profile, opts \\ []) do
-    %{
-      id: profile.id,
-      label: Strata.SchemaInspector.connection_label(profile),
-      type: :connection,
-      expanded?: Keyword.get(opts, :expanded?, false),
-      children: [
-        %{
-          id: "#{profile.id}_loading",
-          label: "Loading schema...",
-          type: :schema,
-          expanded?: false,
-          children: []
-        }
-      ]
-    }
-  end
-
-  @doc """
-  Fetches live schema trees across all configured profiles concurrently.
-  """
-  def fetch_all_tree_nodes(profiles \\ nil) do
-    profiles =
-      profiles ||
-        try do
-          Strata.ConfigStore.list_profiles()
-        catch
-          _, _ -> []
-        end
-
-    if profiles == [] do
-      load_nodes()
-    else
-      default_expanded? = length(profiles) == 1
-
-      profiles
-      |> Task.async_stream(
-        fn profile ->
-          Strata.SchemaInspector.fetch_tree_nodes(profile, expanded?: default_expanded?)
-        end,
-        max_concurrency: 4,
-        timeout: 10_000,
-        on_timeout: :kill_task
-      )
-      |> Enum.zip(profiles)
-      |> Enum.map(fn
-        {{:ok, node}, _profile} ->
-          node
-
-        {{:exit, _reason}, profile} ->
-          Strata.SchemaInspector.fetch_fallback_nodes(profile, :timeout,
-            expanded?: default_expanded?
-          )
-      end)
-    end
-  end
+  defdelegate fetch_table_count(profile, table_name, opts \\ []), to: Queries
 
   @doc """
   Flattens hierarchical tree nodes into visible flat items based on `expanded?` state.
@@ -157,17 +53,18 @@ defmodule Strata.UI.Components.Sidebar do
   end
 
   @doc """
-  Returns the visible flattened list of tree nodes for `app`, applying `sidebar_filter` when present.
+  Returns the visible flattened list of tree nodes for `app`, applying `sidebar.filter` when present.
   """
   @spec visible_nodes(map()) :: [map()]
-  def visible_nodes(%{sidebar_nodes: nodes, selected_tree_node_id: sel_id} = app) do
-    filter = Map.get(app, :sidebar_filter, "") || ""
+  def visible_nodes(app) when is_map(app) do
+    sb = Map.get(app, :sidebar) || %Strata.UI.State.SidebarState{}
+    filter = sb.filter || ""
 
     if String.trim(filter) == "" do
-      flatten_visible_nodes(nodes, sel_id)
+      flatten_visible_nodes(sb.nodes, sb.selected_id)
     else
-      filtered = filter_tree_nodes(nodes, String.downcase(String.trim(filter)))
-      flatten_visible_nodes(filtered, sel_id)
+      filtered = filter_tree_nodes(sb.nodes, String.downcase(String.trim(filter)))
+      flatten_visible_nodes(filtered, sb.selected_id)
     end
   end
 
@@ -193,7 +90,7 @@ defmodule Strata.UI.Components.Sidebar do
   @doc """
   Handles navigation keys in tree view (:up, :down, :right, :left, :enter).
   """
-  def handle_key(%{sidebar_nodes: _nodes, selected_tree_node_id: sel_id} = app, key) do
+  def handle_key(%{sidebar: %{selected_id: sel_id} = sb} = app, key) do
     visible = visible_nodes(app)
 
     case key do
@@ -203,9 +100,9 @@ defmodule Strata.UI.Components.Sidebar do
         if next_node do
           new_idx = Enum.find_index(visible, &(&1.id == next_node.id)) || 0
           viewport_h = sidebar_viewport_h(app)
-          offset = Map.get(app, :sidebar_scroll_offset, 0)
+          offset = sb.scroll_offset || 0
           new_offset = ensure_visible(offset, new_idx, viewport_h, length(visible))
-          %{app | selected_tree_node_id: next_node.id, sidebar_scroll_offset: new_offset}
+          %{app | sidebar: %{sb | selected_id: next_node.id, scroll_offset: new_offset}}
         else
           app
         end
@@ -216,9 +113,9 @@ defmodule Strata.UI.Components.Sidebar do
         if prev_node do
           new_idx = Enum.find_index(visible, &(&1.id == prev_node.id)) || 0
           viewport_h = sidebar_viewport_h(app)
-          offset = Map.get(app, :sidebar_scroll_offset, 0)
+          offset = sb.scroll_offset || 0
           new_offset = ensure_visible(offset, new_idx, viewport_h, length(visible))
-          %{app | selected_tree_node_id: prev_node.id, sidebar_scroll_offset: new_offset}
+          %{app | sidebar: %{sb | selected_id: prev_node.id, scroll_offset: new_offset}}
         else
           app
         end
@@ -232,7 +129,7 @@ defmodule Strata.UI.Components.Sidebar do
             update_node_expanded(app, sel_id, true)
 
           true ->
-            Strata.UI.App.set_focus(app, :datagrid)
+            Tabs.set_focus(app, :datagrid)
         end
 
       :left ->
@@ -254,9 +151,9 @@ defmodule Strata.UI.Components.Sidebar do
             if parent_node do
               new_idx = Enum.find_index(visible, &(&1.id == parent_node.id)) || 0
               viewport_h = sidebar_viewport_h(app)
-              offset = Map.get(app, :sidebar_scroll_offset, 0)
+              offset = sb.scroll_offset || 0
               new_offset = ensure_visible(offset, new_idx, viewport_h, length(visible))
-              %{app | selected_tree_node_id: parent_node.id, sidebar_scroll_offset: new_offset}
+              %{app | sidebar: %{sb | selected_id: parent_node.id, scroll_offset: new_offset}}
             else
               app
             end
@@ -274,38 +171,41 @@ defmodule Strata.UI.Components.Sidebar do
           toggle_node_expanded(app, sel_id)
         end
 
-      k when k in ["r", "R", :f5] ->
-        Strata.UI.App.refresh_sidebar_selection(app)
+      "r" ->
+        SidebarHandler.refresh_sidebar_selection(app, &Grid.load_table_async/3)
 
-      k when k in ["u", "U"] ->
-        Strata.UI.App.disconnect_selected_connection(app)
+      "u" ->
+        SidebarHandler.disconnect_selected_connection(app)
 
-      k when k in ["c", "C"] ->
+      "c" ->
         collapse_all_nodes(app)
 
-      k when k in ["o", "O", "x", "X"] ->
+      "o" ->
         expand_all_nodes(app)
 
-      k when k in ["a", "A", {:ctrl, "a"}] ->
-        Strata.UI.App.push_modal(app, Strata.UI.Components.ConnectionModal.new())
+      "a" ->
+        StateHelpers.push_modal(app, Strata.UI.Components.ConnectionModal.new())
 
-      k when k in ["e", "E"] ->
+      "e" ->
         case resolve_profile_for_selection(app) do
           nil ->
             %{app | status_message: "No connection selected to edit"}
 
           profile ->
-            Strata.UI.App.push_modal(
+            StateHelpers.push_modal(
               app,
               Strata.UI.Components.ConnectionModal.new(profile: profile)
             )
         end
 
-      k when k in ["d", "D"] ->
+      "d" ->
         delete_selected_connection(app)
 
+      "g" ->
+        SchemaGraph.open_schema_graph(app)
+
       "/" ->
-        %{app | sidebar_filter_active: true, sidebar_filter: Map.get(app, :sidebar_filter, "")}
+        put_in(app.sidebar.filter_active, true)
 
       _other ->
         app
@@ -313,7 +213,7 @@ defmodule Strata.UI.Components.Sidebar do
   end
 
   defp delete_selected_connection(app) do
-    sel_id = app.selected_tree_node_id
+    sel_id = app.sidebar.selected_id
 
     profile =
       try do
@@ -324,16 +224,8 @@ defmodule Strata.UI.Components.Sidebar do
       end
 
     if profile do
-      modal = %{
-        type: :confirm_delete_connection,
-        title: "CONFIRM DELETE",
-        profile_id: profile.id,
-        profile_name: profile.name,
-        content:
-          "\n  Delete connection '#{profile.name}'?\n\n  All cached schema/table state for this profile will be cleared.\n\n  [y / Enter] Confirm Delete    [n / Esc] Cancel"
-      }
-
-      Strata.UI.App.push_modal(app, modal)
+      modal = Strata.UI.Components.ConfirmDeleteModal.new(profile)
+      StateHelpers.push_modal(app, modal)
     else
       %{app | status_message: "Select a connection node to delete"}
     end
@@ -371,8 +263,7 @@ defmodule Strata.UI.Components.Sidebar do
 
     %{
       app
-      | sidebar_nodes: nodes,
-        selected_tree_node_id: first_id,
+      | sidebar: %{app.sidebar | nodes: nodes, selected_id: first_id},
         status_message: "🗑️ Deleted connection '#{name}'"
     }
   end
@@ -382,7 +273,7 @@ defmodule Strata.UI.Components.Sidebar do
   """
   def resolve_selection_context(app) do
     profile = resolve_profile_for_selection(app)
-    node = find_node_by_id(app.sidebar_nodes, app.selected_tree_node_id)
+    node = find_node_by_id(app.sidebar.nodes, app.sidebar.selected_id)
     schema = if node, do: Map.get(node, :schema), else: nil
     {profile, schema}
   end
@@ -402,7 +293,7 @@ defmodule Strata.UI.Components.Sidebar do
   Resolves matching `ConnectionProfile` for the selected tree node.
   """
   def resolve_profile_for_selection(app) do
-    sel_id = app.selected_tree_node_id
+    sel_id = app.sidebar.selected_id
 
     if sel_id in ["no_conn_prompt", "add_conn_hint"] do
       nil
@@ -426,120 +317,23 @@ defmodule Strata.UI.Components.Sidebar do
   otherwise queries the persistent connection worker and caches the result.
   """
   def load_table_data(app, table_name, opts \\ []) do
-    Strata.UI.App.load_table_async(app, table_name, opts)
-  end
-
-  @doc """
-  Builds a safely quoted `table` or `schema.table` reference for the given driver.
-  """
-  def qualify_table(driver, table_name, nil),
-    do: Strata.Adapter.quote_identifier(driver, table_name)
-
-  def qualify_table(driver, table_name, ""),
-    do: Strata.Adapter.quote_identifier(driver, table_name)
-
-  def qualify_table(driver, table_name, schema) do
-    case Strata.Adapter.normalize_driver(driver) do
-      :postgres ->
-        Strata.Adapter.quote_identifier(driver, schema) <>
-          "." <> Strata.Adapter.quote_identifier(driver, table_name)
-
-      _ ->
-        Strata.Adapter.quote_identifier(driver, table_name)
-    end
-  end
-
-  @doc """
-  Fetches a chunk of rows from `table_name` starting at `offset` with limit `limit`.
-  Supports optional `:schema`, `:order_by` (`{col_name, :asc | :desc}`), and `:where`.
-  Reuses persistent ConnectionWorker and preserves raw cell types for `Strata.Formatter`.
-  Returns `{:ok, columns, rows}` or `{:error, reason}`.
-  """
-  def fetch_table_chunk(profile, table_name, offset, limit \\ 100, opts \\ []) do
-    schema = Keyword.get(opts, :schema)
-    order_by = Keyword.get(opts, :order_by)
-    where_clause = Keyword.get(opts, :where)
-    qualified_table = qualify_table(profile.driver, table_name, schema)
-
-    where_sql =
-      if is_binary(where_clause) and String.trim(where_clause) != "" do
-        " WHERE #{String.trim(where_clause)}"
-      else
-        ""
-      end
-
-    order_sql =
-      case order_by do
-        {col_name, dir} when is_binary(col_name) and dir in [:asc, :desc] ->
-          q_col = Strata.Adapter.quote_identifier(profile.driver, col_name)
-          dir_sql = if dir == :asc, do: "ASC", else: "DESC"
-          " ORDER BY #{q_col} #{dir_sql}"
-
-        _ ->
-          ""
-      end
-
-    sql =
-      "SELECT * FROM #{qualified_table}#{where_sql}#{order_sql} LIMIT #{limit} OFFSET #{offset};"
-
-    case Strata.ConnectionWorker.execute_query_for_profile(profile, sql) do
-      {:ok, %{columns: cols, rows: rows}} ->
-        {:ok, cols, rows}
-
-      {:error, reason} ->
-        {:error, Strata.Formatter.format_error(reason)}
-
-      _ ->
-        {:error, "Failed to query table"}
-    end
-  rescue
-    e -> {:error, Exception.message(e)}
-  end
-
-  @doc """
-  Fetches exact total row count (`SELECT COUNT(*)`) for a table.
-  """
-  @spec fetch_table_count(Strata.ConnectionProfile.t(), String.t(), keyword()) ::
-          {:ok, non_neg_integer()} | {:error, term()}
-  def fetch_table_count(profile, table_name, opts \\ []) do
-    schema = Keyword.get(opts, :schema)
-    qualified_table = qualify_table(profile.driver, table_name, schema)
-    sql = "SELECT COUNT(*) FROM #{qualified_table};"
-
-    case Strata.ConnectionWorker.execute_query_for_profile(profile, sql) do
-      {:ok, %{rows: [[count | _] | _]}} when is_integer(count) ->
-        {:ok, count}
-
-      {:ok, %{rows: [[count | _] | _]}} when is_binary(count) ->
-        case Integer.parse(count) do
-          {int, _} -> {:ok, int}
-          :error -> {:error, :invalid_count}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
-
-      _ ->
-        {:error, :invalid_count}
-    end
-  rescue
-    e -> {:error, Exception.message(e)}
+    Grid.load_table_async(app, table_name, opts)
   end
 
   @doc """
   Collapses all expandable tree nodes in sidebar.
   """
-  def collapse_all_nodes(%{sidebar_nodes: nodes} = app) do
+  def collapse_all_nodes(%{sidebar: %{nodes: nodes} = sb} = app) do
     updated = map_all_nodes(nodes, fn n -> Map.put(n, :expanded?, false) end)
-    %{app | sidebar_nodes: updated, sidebar_scroll_offset: 0}
+    %{app | sidebar: %{sb | nodes: updated, scroll_offset: 0}}
   end
 
   @doc """
   Expands/explores all expandable tree nodes in sidebar.
   """
-  def expand_all_nodes(%{sidebar_nodes: nodes} = app) do
+  def expand_all_nodes(%{sidebar: %{nodes: nodes} = sb} = app) do
     updated = map_all_nodes(nodes, fn n -> Map.put(n, :expanded?, true) end)
-    %{app | sidebar_nodes: updated}
+    %{app | sidebar: %{sb | nodes: updated}}
   end
 
   defp map_all_nodes(nodes, func) do
@@ -553,128 +347,6 @@ defmodule Strata.UI.Components.Sidebar do
         node
       end
     end)
-  end
-
-  @doc """
-  Renders only the visible viewport slice of the sidebar tree so scrolling DataGrid
-  or Inspector does not build `Span`/`Line` structs for off-screen tree nodes.
-  """
-  def render_viewport(app, area) do
-    visible = visible_nodes(app)
-    total = length(visible)
-    viewport_h = max(1, area.height - 2)
-    scroll_offset = Map.get(app, :sidebar_scroll_offset, 0)
-    max_offset = max(0, total - viewport_h)
-    clamped_offset = min(scroll_offset, max_offset)
-    selected_idx = Enum.find_index(visible, &(&1.id == app.selected_tree_node_id)) || 0
-
-    statuses = Map.get(app, :connection_statuses, %{})
-    active_table = Map.get(app, :selected_table)
-    active_schema = Map.get(app, :selected_schema)
-
-    styled_items =
-      visible
-      |> Enum.slice(clamped_offset, viewport_h)
-      |> Enum.map(fn item ->
-        {_plain, line} = format_sidebar_item(item, statuses, active_table, active_schema)
-        line
-      end)
-
-    %{
-      title: sidebar_title(app),
-      styled_items: styled_items,
-      selected_index: selected_idx,
-      total: total,
-      max_offset: max_offset,
-      clamped_offset: clamped_offset,
-      viewport_h: viewport_h
-    }
-  end
-
-  defp sidebar_title(app) do
-    filter = Map.get(app, :sidebar_filter, "") || ""
-    filter_active? = Map.get(app, :sidebar_filter_active, false)
-
-    if filter_active? or filter != "" do
-      cursor = if filter_active?, do: "▌", else: ""
-      "CONNECTIONS / 🔍 #{filter}#{cursor}"
-    else
-      "CONNECTIONS / SCHEMA"
-    end
-  end
-
-  defp format_sidebar_item(item, statuses, active_table, active_schema) do
-    alias ExRatatui.Style
-    alias ExRatatui.Text.{Line, Span}
-
-    indent = String.duplicate("  ", item.depth)
-
-    is_hint? =
-      is_binary(item.id) and
-        (String.ends_with?(item.id, "_loading") or String.ends_with?(item.id, "_status") or
-           String.ends_with?(item.id, "_idle") or item.id == "add_conn_hint")
-
-    count_suffix =
-      if item.type == :schema and not is_hint? and (item[:child_count] || 0) > 0,
-        do: " (#{item.child_count})",
-        else: ""
-
-    active_table? =
-      item.type in [:table, :view] and is_binary(active_table) and item.label == active_table and
-        (is_nil(active_schema) or is_nil(item[:schema]) or item[:schema] == active_schema)
-
-    {glyph, glyph_style, label_style} =
-      case item.type do
-        :connection ->
-          {dot, dot_fg} =
-            case Map.get(statuses, item.id) do
-              :connected -> {"●", :green}
-              :connecting -> {"◐", :yellow}
-              :disconnected -> {"○", :red}
-              _ -> {"○", :dark_gray}
-            end
-
-          {dot, %Style{fg: dot_fg, modifiers: [:bold]}, %Style{fg: :white, modifiers: [:bold]}}
-
-        :schema ->
-          if is_hint? do
-            h_fg = if String.contains?(item.label, "Offline"), do: :red, else: :dark_gray
-            glyph = if String.ends_with?(to_string(item.id), "_idle"), do: "·", else: "!"
-            {glyph, %Style{fg: h_fg}, %Style{fg: h_fg}}
-          else
-            arrow = if item.expanded?, do: "▾", else: "▸"
-            {arrow, %Style{fg: :cyan}, %Style{fg: :cyan, modifiers: [:bold]}}
-          end
-
-        :view ->
-          l_style =
-            if active_table?, do: %Style{fg: :green, modifiers: [:bold]}, else: %Style{fg: :blue}
-
-          {"◫", %Style{fg: :cyan}, l_style}
-
-        :table ->
-          l_style =
-            if active_table?, do: %Style{fg: :green, modifiers: [:bold]}, else: %Style{fg: :white}
-
-          {"▦", %Style{fg: if(active_table?, do: :green, else: :dark_gray)}, l_style}
-
-        _ ->
-          {type_icon(item.type, item.expanded?, item.has_children?), %Style{}, %Style{}}
-      end
-
-    plain = "#{indent}#{glyph} #{item.label}#{count_suffix}"
-
-    spans =
-      [
-        Span.new("#{indent}#{glyph} ", style: glyph_style),
-        Span.new(item.label, style: label_style)
-      ] ++
-        if(count_suffix != "",
-          do: [Span.new(count_suffix, style: %Style{fg: :dark_gray})],
-          else: []
-        )
-
-    {plain, Line.new(spans)}
   end
 
   defp get_neighbor([], _sel_id, _delta), do: nil
@@ -692,21 +364,22 @@ defmodule Strata.UI.Components.Sidebar do
     end
   end
 
-  defp update_node_expanded(%{sidebar_nodes: nodes} = app, target_id, expanded?)
+  defp update_node_expanded(%{sidebar: %{nodes: nodes} = sb} = app, target_id, expanded?)
        when is_binary(target_id) do
     updated_nodes = map_tree(nodes, target_id, fn n -> Map.put(n, :expanded?, expanded?) end)
-    %{app | sidebar_nodes: updated_nodes}
+    %{app | sidebar: %{sb | nodes: updated_nodes}}
   end
 
   defp update_node_expanded(app, _target_id, _expanded?), do: app
 
-  defp toggle_node_expanded(%{sidebar_nodes: nodes} = app, target_id) when is_binary(target_id) do
+  defp toggle_node_expanded(%{sidebar: %{nodes: nodes} = sb} = app, target_id)
+       when is_binary(target_id) do
     updated_nodes =
       map_tree(nodes, target_id, fn n ->
         Map.update(n, :expanded?, true, &(not &1))
       end)
 
-    %{app | sidebar_nodes: updated_nodes}
+    %{app | sidebar: %{sb | nodes: updated_nodes}}
   end
 
   defp toggle_node_expanded(app, _target_id), do: app
@@ -729,11 +402,6 @@ defmodule Strata.UI.Components.Sidebar do
       end
     end)
   end
-
-  defp type_icon(:column, _exp?, _children?), do: "·"
-  defp type_icon(_other, true, true), do: "▾"
-  defp type_icon(_other, false, true), do: "▸"
-  defp type_icon(_other, _exp?, false), do: "•"
 
   defp sidebar_viewport_h(app) do
     {_w, h} = Map.get(app, :window_size, {120, 40})

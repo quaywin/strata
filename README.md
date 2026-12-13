@@ -10,10 +10,10 @@
 ## ✨ Features
 
 - **Multi-Engine, SSH & Safe Mode**: Native **PostgreSQL**, **MySQL / MariaDB**, and **SQLite** support with on-demand or `auto_connect` profiles, `~/.ssh/config` discovery, Erlang `:ssh` tunneling, `${VAR}` environment-variable secret resolution, and per-connection **Safe Mode** (`Standard`, `Confirm Writes`, `Read-Only`).
-- **Isolated `:control` Channel & Cancellation**: Metadata refreshes and `Ctrl+X` active-query cancellation (`pg_cancel_backend` / `KILL QUERY`) run on an isolated `:control` connection sharing the SSH tunnel so long queries never block the UI.
+- **Isolated `:control` Channel & Cancellation**: Metadata refreshes and `ctrl+x` active-query cancellation (`pg_cancel_backend` / `KILL QUERY`) run on an isolated `:control` connection sharing the SSH tunnel so long queries never block the UI.
 - **Dual-Mode Data Grid, ETS Offload & Staged Editing**: Smooth scrolling and viewport rendering over large datasets via chunked ETS storage, **Browsing Mode** vs cell-level **Select Mode**, inline editing, `NULL` assignment, row insert/delete staging, Safe Mode commit confirmation, and revert.
-- **Live Watch Mode, Filter, Sort, Structure & Export**: Press `W` for coalesced live polling (plus `Postgrex.Notifications` `LISTEN` triggers on Postgres) with cell-level diff highlighting, interactive `Column / Operator / Value / Sort` filter bar, table structure view, and export to **CSV**, **JSON**, or **SQL `INSERT`**.
-- **Tabbed SQL Editor, History, Explain & Fan-out**: Multi-tab workspace with undo/redo (`Ctrl+Z` / `Alt+Z`), clause-aware autocompletion, pure-Elixir linting, **Query History & Saved Bookmarks** (`Ctrl+H` / `Ctrl+B`), `EXPLAIN` hotspot highlighting (`Ctrl+Y`), and multi-database **Fan-out Queries**.
+- **Live Watch Mode, Filter, Sort, Structure & Export**: Press `w` for coalesced live polling (plus `Postgrex.Notifications` `LISTEN` triggers on Postgres) with cell-level diff highlighting, interactive `Column / Operator / Value / Sort` filter bar, table structure view, and export to **CSV**, **JSON**, or **SQL `INSERT`**.
+- **Tabbed SQL Editor, History, Explain & Fan-out**: Multi-tab workspace with undo/redo (`ctrl+z` / `alt+z`), clause-aware autocompletion, pure-Elixir linting, **Query History & Saved Bookmarks** (`ctrl+h` / `ctrl+b`), `EXPLAIN` hotspot highlighting (`ctrl+y`), and multi-database **Fan-out Queries**.
 - **Local AI SQL Assistant**: Integrates with installed `claude`, `codex`, or `agy` CLIs in a right-hand chat drawer with schema-aware context, per-tab conversation history, and re-applicable SQL turns.
 - **MCP Server (`strata mcp`) & LiveBridge IPC**: Built-in stdio **Model Context Protocol (JSON-RPC 2.0)** server with shared `Strata.Actions` tool registry and per-instance Unix domain sockets (`LiveBridge`) so external AI agents can query safely or drive running TUI windows.
 - **Live Inspector & Universal Copy**: Right-hand Inspector drawer with JSON pretty-printing, 16-byte UUID decoding, and Hex/ASCII binary dumps, plus shift-free drag-to-select clipboard copy (OS clipboard + **OSC 52** for SSH/`tmux`).
@@ -84,7 +84,7 @@ strata update                    # Self-update standalone binary (--update)
 strata update --version v0.1.10  # Update to a specific tag
 ```
 
-In-app updates are also available under **Actions** (`?` or `Ctrl+P`) → **Check for Updates**.
+In-app updates are also available under **Actions** (`?` or `ctrl+p`) → **Check for Updates**.
 
 ### MCP Server (`strata mcp`)
 
@@ -112,42 +112,47 @@ Exposed MCP tools via `Strata.Actions`:
 
 | Key | Action |
 | :--- | :--- |
-| `1` / `2` / `3` (`Ctrl+1/2/3`, `F1/F2`) | Switch to **Table View** / **SQL View** / **Data Grid** |
-| `Tab` / `Shift+Tab` | Cycle focus (`Sidebar` ↔ `Editor` ↔ `AI Panel` ↔ `Data Grid`) |
-| `Ctrl+T` / `Ctrl+W` / `Ctrl+←` `→` | New / Close / Switch tabs |
-| `Ctrl+H` / `Ctrl+X` | Open **Query History & Bookmarks** / Cancel active running query |
-| `Ctrl+O` / `F6` | Toggle / focus **AI SQL Assistant** |
-| `F3` / `F4` | Toggle **Table Structure** / **Right Inspector** |
-| `?` / `Ctrl+P` | Open contextual **Actions Menu** (includes **Fan-out Query**, **Watch**, **Updates**) |
-| `q` | Quit (outside Editor / AI Panel, with no modal open) |
+| `1` / `2` / `3` | Switch to **Table View** / **SQL View** / **Schema Graph (ERD)** |
+| `tab` / `shift+tab` | Cycle focus (`Sidebar` ↔ `Editor` ↔ `AI Panel` ↔ `Data Grid`) |
+| `ctrl+t` / `ctrl+w` / `ctrl+←` `ctrl+→` | New / Close / Switch tabs |
+| `ctrl+h` / `ctrl+x` | Open **Query History & Bookmarks** / Cancel active running query |
+| `ctrl+o` | Toggle / focus **AI SQL Assistant** |
+| `s` / `p` (`ctrl+d`) | Toggle **Table Structure** / **Right Inspector** |
+| `?` / `ctrl+p` | Open contextual **Actions Menu** (includes **Fan-out Query**, **Watch**, **Updates**) |
+| `ctrl+q` / `q×2` | Quit (outside Editor / AI Panel, with no modal open) |
 
-### Sidebar, SQL Editor & AI Panel
+### Sidebar, SQL Editor, AI Panel & Schema Graph
 
 | Scope | Key | Action |
 | :--- | :--- | :--- |
-| **Sidebar** | `↑↓←→` / `Enter` / `/` | Navigate tree / Connect or open table / Filter tree |
-| **Sidebar** | `r` (`F5`) / `u` / `c` / `o` | Connect & refresh / Disconnect / Collapse all / Expand all |
+| **Sidebar** | `↑↓←→` / `enter` (`space`) / `/` | Navigate tree / Connect or open table / Filter tree |
+| **Sidebar** | `r` / `u` / `c` / `o` / `g` | Refresh / Disconnect / Collapse all / Expand all / Open Schema Graph |
 | **Sidebar** | `a` / `e` / `d` | Add / Edit / Delete connection profile |
-| **SQL Editor** | `Ctrl+Enter` (`Ctrl+R`) / `Ctrl+Y` | Execute query / Run `EXPLAIN` (with hotspot highlights) |
-| **SQL Editor** | `Ctrl+B` / `Ctrl+K` | Save query bookmark / Clear editor |
-| **SQL Editor** | `Ctrl+Z` / `Alt+Z` (`Ctrl+Shift+Z`) | Undo / Redo SQL edit |
-| **SQL Editor** | `Ctrl+Space` / `Tab` or `Enter` | Trigger / Accept autocomplete (`Esc` dismiss or focus grid) |
-| **AI Panel** | `Enter` / `Shift+Enter` (`Ctrl+J`) | Send prompt / Insert newline |
-| **AI Panel** | `↑` / `Enter` (in history) / `Ctrl+L` | Browse turns / Apply turn SQL / Reset conversation (`Esc` back) |
+| **SQL Editor** | `ctrl+enter` (`ctrl+r`) / `ctrl+y` | Execute query / Run `EXPLAIN` (with hotspot highlights) |
+| **SQL Editor** | `ctrl+b` / `ctrl+k` / `alt+k` (`ctrl+u`) | Save query bookmark / Kill to line end / Clear editor |
+| **SQL Editor** | `ctrl+z` / `alt+z` | Undo / Redo SQL edit |
+| **SQL Editor** | `ctrl+space` / `tab` or `enter` | Trigger / Accept autocomplete (`esc` dismiss or focus grid) |
+| **AI Panel** | `enter` / `alt+enter` (`ctrl+j`) | Send prompt / Insert newline |
+| **AI Panel** | `↑` / `enter` (in history) / `ctrl+l` / `ctrl+f` | Browse turns / Apply turn SQL / Reset chat / Fix SQL error (`esc` back) |
+| **Schema Graph** | `↑↓←→` (`hjkl`) / `pgup` `pgdn` · `[` `]` (`alt+arrows`) | Navigate table cards / Pan canvas |
+| **Schema Graph** | `enter` (`space`) / `e` / `/` / `r` / `esc` | Open table / Toggle FK edges / Filter tables / Refresh / Back |
 
 ### Data Grid & Inspector
 
 | Key | Action |
 | :--- | :--- |
-| `v` / `Enter` / `Space` | Enter **Select Mode** (`Esc` or `v` returns to Browsing) |
-| `↑↓←→` / `hjkl` / `g` `G` / `PgUp` `PgDn` | Navigate or scroll (`s` toggles Structure, `Ctrl+G` opens query in SQL tab) |
-| `W` | Toggle live **Watch Mode** (polling / Postgres `LISTEN` + cell diff highlight) |
-| `f` or `/` / `Shift+F` / `Ctrl+L` | Open Filter & Sort bar / Filter by selected cell / Clear filter |
-| `o` / `-` | Sort picker or sort active column / Clear sort |
-| `e` / `i` / `d` | Inline edit (`Ctrl+N` = `NULL`) / Insert blank row / Mark row for delete |
-| `Ctrl+S` / `Ctrl+Z` | Commit / Revert staged changes |
-| `c` (`y`) / `Y` / `E` | Copy cell / Copy row (TSV) / Export (`CSV`, `JSON`, `SQL`) |
-| `Enter` (Select) / `I` (`F4`) | Open / Toggle **Inspector** (`[`/`]` & `{`/`}` scroll, `m` cycle format) |
+| `v` / `enter` / `space` | Enter **Select Mode** (`esc` or `v` returns to Browsing) |
+| `↑↓←→` / `hjkl` / `home` `end` / `pgup` `pgdn` | Navigate or scroll (`s` toggles Structure, `g` opens Schema Graph, `ctrl+g` opens SQL tab) |
+| `w` | Toggle live **Watch Mode** (polling / Postgres `LISTEN` + cell diff highlight) |
+| `f` or `/` / `=` (`ctrl+f`) / `ctrl+l` | Open Filter & Sort bar / Filter by selected cell / Clear filter |
+| `o` / `-` / `r` | Sort picker or sort active column / Clear sort / Refresh table |
+| `e` / `i` / `d` (`delete`) | Inline edit (`ctrl+n` = `null`) / Insert blank row / Mark row for delete |
+| `t` / `b` | Jump to FK target / Return from FK jump |
+| `ctrl+s` / `ctrl+z` | Commit / Revert staged changes |
+| `c` / `y` / `ctrl+v` / `ctrl+e` | Copy cell / Copy row (TSV) / Paste cell / Export (`CSV`, `JSON`, `SQL`) |
+| `enter` (Select) / `p` (`ctrl+d`) | Open / Toggle **Inspector** (`[`/`]` & `,`/`.` scroll, `m` cycle format) |
+
+**Terminal compatibility**: `1` / `2` / `3` switch views outside text inputs on all terminals (from SQL Editor or AI Panel, press `esc` first or open `ctrl+p` Actions; `ctrl+1/2/3` also work with `STRATA_KEYBOARD_ENHANCEMENT=true` or terminals forwarding `cmd+1/2/3`). On macOS, `alt+*` shortcuts (`alt+z`, `alt+k`, `alt+enter`, `alt+arrows`) require Option-as-Meta in your terminal; non-Alt fallbacks exist for clear (`ctrl+u`), AI newline (`ctrl+j`), graph pan (`pgup`/`pgdn` & `[`/`]`), and redo (`ctrl+p` → Redo SQL Edit).
 
 **Mouse**: Click to focus, switch tabs, or load tables; double-click a grid cell to inspect it; scroll independently per pane; click-and-drag anywhere (without `Shift`) to copy screen text; click outside modals to dismiss.
 

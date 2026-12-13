@@ -106,7 +106,7 @@ defmodule Strata.UI.Handlers.QueryExec do
       send(caller, {:sql_query_finished, req_id, tab_id, elapsed, profile, ddl?, res})
     end)
 
-    %{app | status_message: "⏳ Executing SQL query... (Ctrl+X to cancel)"}
+    %{app | status_message: "⏳ Executing SQL query... (ctrl+x to cancel)"}
   end
 
   defp dispatch_sql_execution(app, tab, profile, sql, false) do
@@ -166,7 +166,7 @@ defmodule Strata.UI.Handlers.QueryExec do
 
     needs_schema_load? =
       ddl? or
-        (profile != nil and SidebarHandler.idle_connection_node?(state.sidebar_nodes, profile.id))
+        (profile != nil and SidebarHandler.idle_connection_node?(state.sidebar.nodes, profile.id))
 
     if needs_schema_load? and match?({:ok, _}, result) and profile != nil do
       SidebarHandler.refresh_connection_schema_async(state, profile)
@@ -192,6 +192,8 @@ defmodule Strata.UI.Handlers.QueryExec do
             batch_size: 100
           )
 
+        if is_nil(ets_tab_id), do: Strata.DataStore.delete_tab_grid(tab_id)
+
         more_hint = if has_more?, do: "+", else: ""
         record_query_history(state, tab_id, elapsed, :ok, row_count)
 
@@ -207,6 +209,7 @@ defmodule Strata.UI.Handlers.QueryExec do
       {:error, reason} ->
         msg = Strata.Formatter.format_error(reason)
         err_grid = DataGrid.new(["error"], [[msg]], has_more: false, loading_more: false)
+        Strata.DataStore.delete_tab_grid(tab_id)
         record_query_history(state, tab_id, elapsed, :error, 0)
 
         state
@@ -277,7 +280,7 @@ defmodule Strata.UI.Handlers.QueryExec do
             {:ok, %{rows: new_rows, has_more: has_more}} ->
               updated_grid =
                 grid
-                |> DataGrid.append_rows(new_rows, has_more)
+                |> DataGrid.append_rows(new_rows, has_more, dedup: false)
                 |> DataGrid.maybe_promote_to_ets(tab_id)
 
               state
@@ -376,6 +379,7 @@ defmodule Strata.UI.Handlers.QueryExec do
       {:error, reason} ->
         msg = Strata.Formatter.format_error(reason)
         err_grid = DataGrid.new(["error"], [[msg]], has_more: false, loading_more: false)
+        Strata.DataStore.delete_tab_grid(tab_id)
 
         state
         |> StateHelpers.update_tab_by_id(tab_id, fn t ->
@@ -413,7 +417,7 @@ defmodule Strata.UI.Handlers.QueryExec do
             profile_name: Keyword.get(opts, :profile_name) || (profile && profile.name) || "Query"
           })
 
-        %{app | status_message: "★ Saved '#{title}' to Query Bookmarks (Ctrl+H to open)"}
+        %{app | status_message: "★ Saved '#{title}' to Query Bookmarks (ctrl+h to open)"}
 
       true ->
         %{app | status_message: "⚠️ Query history store not active"}
@@ -495,6 +499,7 @@ defmodule Strata.UI.Handlers.QueryExec do
       {:error, reason} ->
         msg = Strata.Formatter.format_error(reason)
         err_grid = DataGrid.new(["error"], [[msg]], has_more: false, loading_more: false)
+        Strata.DataStore.delete_tab_grid(tab_id)
 
         state
         |> StateHelpers.update_tab_by_id(tab_id, fn t ->
@@ -504,9 +509,9 @@ defmodule Strata.UI.Handlers.QueryExec do
     end
   end
 
-  defp maybe_offload_to_ets(tab_id, {:ok, %{columns: cols, rows: rows} = res_map})
+  defp maybe_offload_to_ets({:ok, %{columns: cols, rows: rows} = res_map}, tab_id)
        when is_binary(tab_id) and is_list(rows) do
-    if length(rows) > @ets_offload_threshold and :ets.info(:strata_data_store) != :undefined do
+    if length(rows) > @ets_offload_threshold and Strata.DataStore.available?() do
       total_count = Strata.DataStore.put_tab_grid(tab_id, cols, rows)
 
       {:ok,
@@ -519,7 +524,7 @@ defmodule Strata.UI.Handlers.QueryExec do
     end
   end
 
-  defp maybe_offload_to_ets(_tab_id, other), do: other
+  defp maybe_offload_to_ets(other, _tab_id), do: other
 
   defp record_query_history(state, tab_id, elapsed, status, row_count) do
     if Process.whereis(Strata.QueryHistoryStore) do

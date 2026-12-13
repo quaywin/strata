@@ -3,6 +3,7 @@ defmodule Strata.UI.Components.SidebarTest do
 
   alias Strata.UI.App
   alias Strata.UI.Components.Sidebar
+  alias Strata.UI.Renderer.Sidebar, as: SidebarRenderer
 
   setup do
     sample_nodes = [
@@ -47,7 +48,9 @@ defmodule Strata.UI.Components.SidebarTest do
       }
     ]
 
-    app = App.new(sidebar_nodes: sample_nodes, selected_tree_node_id: "conn_pg")
+    app =
+      App.new(sidebar: %Strata.UI.State.SidebarState{nodes: sample_nodes, selected_id: "conn_pg"})
+
     {:ok, app: app, sample_nodes: sample_nodes}
   end
 
@@ -80,27 +83,27 @@ defmodule Strata.UI.Components.SidebarTest do
 
   describe "Keyboard navigation in tree view" do
     test "navigates down and up visible nodes", %{app: app} do
-      assert app.selected_tree_node_id == "conn_pg"
+      assert app.sidebar.selected_id == "conn_pg"
 
       app = Sidebar.handle_key(app, :down)
-      assert app.selected_tree_node_id == "conn_pg_public"
+      assert app.sidebar.selected_id == "conn_pg_public"
 
       app = Sidebar.handle_key(app, :down)
-      assert app.selected_tree_node_id == "conn_pg_public_users"
+      assert app.sidebar.selected_id == "conn_pg_public_users"
 
       app = Sidebar.handle_key(app, :up)
-      assert app.selected_tree_node_id == "conn_pg_public"
+      assert app.sidebar.selected_id == "conn_pg_public"
     end
 
     test "toggles node expand/collapse with right and left keys", %{app: app} do
       # Move selection to conn_sqlite (collapsed)
-      app = Map.put(app, :selected_tree_node_id, "conn_sqlite")
+      app = put_in(app.sidebar.selected_id, "conn_sqlite")
 
       # Right expands collapsed node
       app = Sidebar.handle_key(app, :right)
 
       visible_after_expand =
-        Sidebar.flatten_visible_nodes(app.sidebar_nodes, app.selected_tree_node_id)
+        Sidebar.flatten_visible_nodes(app.sidebar.nodes, app.sidebar.selected_id)
 
       assert Enum.any?(visible_after_expand, &(&1.id == "conn_sqlite_logs"))
 
@@ -108,7 +111,7 @@ defmodule Strata.UI.Components.SidebarTest do
       app = Sidebar.handle_key(app, :left)
 
       visible_after_collapse =
-        Sidebar.flatten_visible_nodes(app.sidebar_nodes, app.selected_tree_node_id)
+        Sidebar.flatten_visible_nodes(app.sidebar.nodes, app.sidebar.selected_id)
 
       refute Enum.any?(visible_after_collapse, &(&1.id == "conn_sqlite_logs"))
 
@@ -117,14 +120,14 @@ defmodule Strata.UI.Components.SidebarTest do
       app_focused = Sidebar.handle_key(app_expanded, :right)
       assert app_focused.focus == :datagrid
 
-      app_leaf = Map.put(app, :selected_tree_node_id, "conn_pg_public_users")
+      app_leaf = put_in(app.sidebar.selected_id, "conn_pg_public_users")
       app_leaf_focused = Sidebar.handle_key(app_leaf, :right)
       assert app_leaf_focused.focus == :datagrid
     end
 
     test "pressing enter on table node loads table data, auto-focuses datagrid, and switches to Table View",
          %{app: app} do
-      app = Map.put(app, :selected_tree_node_id, "conn_pg_public_users")
+      app = put_in(app.sidebar.selected_id, "conn_pg_public_users")
       app = Sidebar.handle_key(app, :enter)
 
       assert app.active_view == :table_view
@@ -146,8 +149,8 @@ defmodule Strata.UI.Components.SidebarTest do
 
       visible_c =
         Sidebar.flatten_visible_nodes(
-          app_collapsed.sidebar_nodes,
-          app_collapsed.selected_tree_node_id
+          app_collapsed.sidebar.nodes,
+          app_collapsed.sidebar.selected_id
         )
 
       assert length(visible_c) == 2
@@ -157,21 +160,21 @@ defmodule Strata.UI.Components.SidebarTest do
 
       visible_o =
         Sidebar.flatten_visible_nodes(
-          app_expanded.sidebar_nodes,
-          app_expanded.selected_tree_node_id
+          app_expanded.sidebar.nodes,
+          app_expanded.sidebar.selected_id
         )
 
       assert length(visible_o) > length(visible_c)
     end
 
     test "space key toggles node expansion", %{app: app} do
-      app_sqlite = Map.put(app, :selected_tree_node_id, "conn_sqlite")
+      app_sqlite = put_in(app.sidebar.selected_id, "conn_sqlite")
       app_toggled = Sidebar.handle_key(app_sqlite, :space)
 
       visible =
         Sidebar.flatten_visible_nodes(
-          app_toggled.sidebar_nodes,
-          app_toggled.selected_tree_node_id
+          app_toggled.sidebar.nodes,
+          app_toggled.sidebar.selected_id
         )
 
       assert Enum.any?(visible, &(&1.id == "conn_sqlite_logs"))
@@ -181,7 +184,7 @@ defmodule Strata.UI.Components.SidebarTest do
   describe "Sidebar rendering" do
     test "renders viewport tree component output for given area", %{app: app} do
       area = %{x: 0, y: 0, width: 30, height: 20}
-      vp = Sidebar.render_viewport(app, area)
+      vp = SidebarRenderer.render_viewport(app, area)
 
       assert is_map(vp)
       assert vp.title == "CONNECTIONS / SCHEMA"
@@ -190,8 +193,8 @@ defmodule Strata.UI.Components.SidebarTest do
     end
 
     test "filters tree nodes with / and renders search title", %{app: app} do
-      filtered_app = %{app | sidebar_filter: "ord", sidebar_filter_active: true}
-      vp = Sidebar.render_viewport(filtered_app, %{x: 0, y: 0, width: 30, height: 20})
+      filtered_app = %{app | sidebar: %{app.sidebar | filter: "ord", filter_active: true}}
+      vp = SidebarRenderer.render_viewport(filtered_app, %{x: 0, y: 0, width: 30, height: 20})
 
       texts =
         Enum.map(vp.styled_items, fn line -> Enum.map_join(line.spans, "", & &1.content) end)
@@ -209,7 +212,7 @@ defmodule Strata.UI.Components.SidebarTest do
           connection_statuses: %{"conn_pg" => :connected}
       }
 
-      vp = Sidebar.render_viewport(active_app, %{x: 0, y: 0, width: 30, height: 20})
+      vp = SidebarRenderer.render_viewport(active_app, %{x: 0, y: 0, width: 30, height: 20})
 
       texts =
         Enum.map(vp.styled_items, fn line -> Enum.map_join(line.spans, "", & &1.content) end)
@@ -223,12 +226,11 @@ defmodule Strata.UI.Components.SidebarTest do
     test "render_viewport slices and clamps scroll offset within bounds", %{app: app} do
       scrolled_app = %{
         app
-        | sidebar_scroll_offset: 1,
-          selected_tree_node_id: "conn_pg_public_users"
+        | sidebar: %{app.sidebar | scroll_offset: 1, selected_id: "conn_pg_public_users"}
       }
 
       area = %{x: 0, y: 0, width: 30, height: 5}
-      vp = Sidebar.render_viewport(scrolled_app, area)
+      vp = SidebarRenderer.render_viewport(scrolled_app, area)
 
       assert vp.viewport_h == 3
       assert vp.clamped_offset == 1
@@ -246,18 +248,23 @@ defmodule Strata.UI.Components.SidebarTest do
 
       idle = Sidebar.idle_node(profile)
       assert idle.expanded? == false
-      assert [%{id: "idle_pg_idle", label: "Not connected (Enter to connect)"}] = idle.children
+      assert [%{id: "idle_pg_idle", label: "Not connected (enter to connect)"}] = idle.children
 
       idle_app =
-        App.new(sidebar_nodes: [%{idle | expanded?: true}], selected_tree_node_id: "idle_pg")
+        App.new(
+          sidebar: %Strata.UI.State.SidebarState{
+            nodes: [%{idle | expanded?: true}],
+            selected_id: "idle_pg"
+          }
+        )
 
-      vp = Sidebar.render_viewport(idle_app, %{x: 0, y: 0, width: 45, height: 10})
+      vp = SidebarRenderer.render_viewport(idle_app, %{x: 0, y: 0, width: 45, height: 10})
 
       texts =
         Enum.map(vp.styled_items, fn line -> Enum.map_join(line.spans, "", & &1.content) end)
 
       assert Enum.any?(texts, &String.contains?(&1, "○ 🐘 Prod PG"))
-      assert Enum.any?(texts, &String.contains?(&1, "· Not connected (Enter to connect)"))
+      assert Enum.any?(texts, &String.contains?(&1, "· Not connected (enter to connect)"))
     end
   end
 end

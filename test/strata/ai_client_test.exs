@@ -75,8 +75,10 @@ defmodule Strata.AIClientTest do
         App.new(
           selected_table: "orders",
           selected_schema: "public",
-          selected_tree_node_id: "#{conn_id}_public_tbl_orders",
-          sidebar_nodes: nodes,
+          sidebar: %Strata.UI.State.SidebarState{
+            nodes: nodes,
+            selected_id: "#{conn_id}_public_tbl_orders"
+          },
           datagrid_state: DataGrid.new(["id", "user_id", "total"], [[1, 99, "SECRET_ROW_VALUE"]]),
           tabs: [
             %{

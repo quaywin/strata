@@ -9,7 +9,7 @@ defmodule Strata.UI.Handlers.Sidebar do
   @doc "Refreshes the selected sidebar connection schema or reloads the selected table/view."
   def refresh_sidebar_selection(state, load_table_fn) when is_function(load_table_fn, 3) do
     visible = Sidebar.visible_nodes(state)
-    selected_item = Enum.find(visible, &(&1.id == state.selected_tree_node_id))
+    selected_item = Enum.find(visible, &(&1.id == state.sidebar.selected_id))
 
     if selected_item && selected_item.type in [:table, :view] do
       {profile, schema} = Sidebar.resolve_selection_context(state)
@@ -32,9 +32,9 @@ defmodule Strata.UI.Handlers.Sidebar do
             focused_field: :cancel_button
           )
 
-        StateHelpers.push_modal(%{state | sidebar_filter_active: false}, modal)
+        StateHelpers.push_modal(put_in(state.sidebar.filter_active, false), modal)
       else
-        load_table_fn.(%{state | sidebar_filter_active: false}, selected_item.label,
+        load_table_fn.(put_in(state.sidebar.filter_active, false), selected_item.label,
           refresh: true
         )
       end
@@ -53,24 +53,23 @@ defmodule Strata.UI.Handlers.Sidebar do
         _ = Strata.ConnectionSupervisor.stop_worker(profile.id)
 
         updated_nodes =
-          Enum.map(state.sidebar_nodes, fn node ->
+          Enum.map(state.sidebar.nodes, fn node ->
             if node.id == profile.id, do: Sidebar.idle_node(profile), else: node
           end)
 
         selected_id =
-          if is_binary(state.selected_tree_node_id) and
-               String.starts_with?(state.selected_tree_node_id, profile.id) do
+          if is_binary(state.sidebar.selected_id) and
+               String.starts_with?(state.sidebar.selected_id, profile.id) do
             profile.id
           else
-            state.selected_tree_node_id
+            state.sidebar.selected_id
           end
 
         statuses = Map.delete(state.connection_statuses, profile.id)
 
         %{
           state
-          | sidebar_nodes: updated_nodes,
-            selected_tree_node_id: selected_id,
+          | sidebar: %{state.sidebar | nodes: updated_nodes, selected_id: selected_id},
             connection_statuses: statuses,
             status_message: "🔌 Disconnected '#{profile.name}'"
         }
@@ -80,7 +79,7 @@ defmodule Strata.UI.Handlers.Sidebar do
   @doc "Handles `:right` key in Sidebar, triggering on-demand connection when on an idle node."
   def handle_sidebar_right_async(state) do
     visible = Sidebar.visible_nodes(state)
-    selected_item = Enum.find(visible, &(&1.id == state.selected_tree_node_id))
+    selected_item = Enum.find(visible, &(&1.id == state.sidebar.selected_id))
 
     if unconnected_sidebar_item?(state, selected_item) do
       {:noreply, refresh_selected_connection_schema_async(state)}
@@ -89,16 +88,13 @@ defmodule Strata.UI.Handlers.Sidebar do
     end
   end
 
-  @doc "Handles connection/table action keys (`:f5`, `r`, `enter`, `space`) in Sidebar."
+  @doc "Handles connection/table action keys (`r`, `enter`, `space`) in Sidebar."
   def handle_sidebar_action_async(state, key, load_table_fn) when is_function(load_table_fn, 3) do
     visible = Sidebar.visible_nodes(state)
-    selected_item = Enum.find(visible, &(&1.id == state.selected_tree_node_id))
+    selected_item = Enum.find(visible, &(&1.id == state.sidebar.selected_id))
 
     cond do
-      key == :f5 ->
-        {:noreply, refresh_selected_connection_schema_async(state)}
-
-      key in ["r", "R"] ->
+      key == "r" ->
         {:noreply, refresh_sidebar_selection(state, load_table_fn)}
 
       key in [:enter, :space, " "] and unconnected_sidebar_item?(state, selected_item) ->
@@ -106,7 +102,7 @@ defmodule Strata.UI.Handlers.Sidebar do
 
       selected_item && selected_item.type in [:table, :view] ->
         {:noreply,
-         load_table_fn.(%{state | sidebar_filter_active: false}, selected_item.label,
+         load_table_fn.(put_in(state.sidebar.filter_active, false), selected_item.label,
            refresh: false
          )}
 
@@ -117,22 +113,24 @@ defmodule Strata.UI.Handlers.Sidebar do
 
   @doc "Handles incremental typing inside the Sidebar filter input."
   def handle_sidebar_filter_key(state, key, load_table_fn) when is_function(load_table_fn, 3) do
+    sb = state.sidebar
+
     case key do
       :esc ->
-        %{state | sidebar_filter: "", sidebar_filter_active: false, sidebar_scroll_offset: 0}
+        %{state | sidebar: %{sb | filter: "", filter_active: false, scroll_offset: 0}}
 
       :backspace ->
-        curr = state.sidebar_filter || ""
+        curr = sb.filter || ""
         next = String.slice(curr, 0, max(0, String.length(curr) - 1))
-        sync_sidebar_filter_selection(%{state | sidebar_filter: next, sidebar_scroll_offset: 0})
+        sync_sidebar_filter_selection(%{state | sidebar: %{sb | filter: next, scroll_offset: 0}})
 
       dir when dir in [:up, :down] ->
-        Sidebar.handle_key(%{state | sidebar_filter_active: false}, dir)
-        |> Map.put(:sidebar_filter_active, true)
+        Sidebar.handle_key(put_in(state.sidebar.filter_active, false), dir)
+        |> put_in([:sidebar, :filter_active], true)
 
       :enter ->
         visible = Sidebar.visible_nodes(state)
-        selected = Enum.find(visible, &(&1.id == state.selected_tree_node_id))
+        selected = Enum.find(visible, &(&1.id == sb.selected_id))
 
         target =
           if selected && selected.type in [:table, :view],
@@ -140,9 +138,7 @@ defmodule Strata.UI.Handlers.Sidebar do
             else: Enum.find(visible, &(&1.type in [:table, :view]))
 
         if target do
-          state
-          |> Map.put(:selected_tree_node_id, target.id)
-          |> Map.put(:sidebar_filter_active, false)
+          %{state | sidebar: %{sb | selected_id: target.id, filter_active: false}}
           |> load_table_fn.(target.label, [])
         else
           conn_target =
@@ -150,11 +146,11 @@ defmodule Strata.UI.Handlers.Sidebar do
               do: selected,
               else: Enum.find(visible, &unconnected_sidebar_item?(state, &1))
 
-          cleared = %{state | sidebar_filter_active: false}
+          cleared = put_in(state.sidebar.filter_active, false)
 
           if conn_target do
             cleared
-            |> Map.put(:selected_tree_node_id, conn_target.id)
+            |> put_in([:sidebar, :selected_id], conn_target.id)
             |> refresh_selected_connection_schema_async()
           else
             cleared
@@ -163,8 +159,12 @@ defmodule Strata.UI.Handlers.Sidebar do
 
       k when is_binary(k) ->
         if String.length(k) == 1 do
-          next = (state.sidebar_filter || "") <> k
-          sync_sidebar_filter_selection(%{state | sidebar_filter: next, sidebar_scroll_offset: 0})
+          next = (sb.filter || "") <> k
+
+          sync_sidebar_filter_selection(%{
+            state
+            | sidebar: %{sb | filter: next, scroll_offset: 0}
+          })
         else
           state
         end
@@ -177,7 +177,7 @@ defmodule Strata.UI.Handlers.Sidebar do
   defp sync_sidebar_filter_selection(state) do
     visible = Sidebar.visible_nodes(state)
     next_sel = Enum.find(visible, &(&1.type in [:table, :view])) || List.first(visible)
-    %{state | selected_tree_node_id: (next_sel && next_sel.id) || state.selected_tree_node_id}
+    put_in(state.sidebar.selected_id, (next_sel && next_sel.id) || state.sidebar.selected_id)
   end
 
   @doc "Starts asynchronous schema loading tasks for auto-connect profiles."
@@ -189,7 +189,7 @@ defmodule Strata.UI.Handlers.Sidebar do
     default_expanded? = length(all_profiles) <= 1
 
     {updated_nodes, updated_statuses} =
-      Enum.reduce(profiles, {state.sidebar_nodes, state.connection_statuses}, fn profile,
+      Enum.reduce(profiles, {state.sidebar.nodes, state.connection_statuses}, fn profile,
                                                                                  {nodes_acc,
                                                                                   statuses_acc} ->
         loading = Sidebar.loading_node(profile, expanded?: default_expanded?)
@@ -205,7 +205,11 @@ defmodule Strata.UI.Handlers.Sidebar do
       end)
     end)
 
-    %{state | sidebar_nodes: updated_nodes, connection_statuses: updated_statuses}
+    %{
+      state
+      | sidebar: %{state.sidebar | nodes: updated_nodes},
+        connection_statuses: updated_statuses
+    }
   end
 
   @doc "Reconciles sidebar connection nodes after profiles are saved/edited/deleted."
@@ -239,15 +243,15 @@ defmodule Strata.UI.Handlers.Sidebar do
     caller = self()
 
     updated_nodes =
-      if connection_node_placeholder?(state.sidebar_nodes, profile.id) or
-           not Enum.any?(state.sidebar_nodes, &(&1.id == profile.id)) do
+      if connection_node_placeholder?(state.sidebar.nodes, profile.id) or
+           not Enum.any?(state.sidebar.nodes, &(&1.id == profile.id)) do
         upsert_connection_node(
-          state.sidebar_nodes,
+          state.sidebar.nodes,
           profile.id,
           Sidebar.loading_node(profile, expanded?: true)
         )
       else
-        state.sidebar_nodes
+        state.sidebar.nodes
       end
 
     updated_statuses = Map.put(state.connection_statuses, profile.id, :connecting)
@@ -259,7 +263,7 @@ defmodule Strata.UI.Handlers.Sidebar do
 
     %{
       state
-      | sidebar_nodes: updated_nodes,
+      | sidebar: %{state.sidebar | nodes: updated_nodes},
         connection_statuses: updated_statuses,
         status_message: "⏳ Connecting & loading schema for '#{profile.name}'..."
     }
@@ -267,12 +271,12 @@ defmodule Strata.UI.Handlers.Sidebar do
 
   @doc "Applies `:connection_schema_loaded` message to sidebar state and triggers column prefetch."
   def handle_schema_loaded(state, profile_id, new_node) do
-    updated_nodes = upsert_connection_node(state.sidebar_nodes, profile_id, new_node)
+    updated_nodes = upsert_connection_node(state.sidebar.nodes, profile_id, new_node)
 
     first_id =
       case List.first(updated_nodes) do
-        nil -> state.selected_tree_node_id
-        n -> state.selected_tree_node_id || n.id
+        nil -> state.sidebar.selected_id
+        n -> state.sidebar.selected_id || n.id
       end
 
     offline_reason = offline_node_message(new_node)
@@ -311,8 +315,7 @@ defmodule Strata.UI.Handlers.Sidebar do
 
     %{
       state
-      | sidebar_nodes: updated_nodes,
-        selected_tree_node_id: first_id,
+      | sidebar: %{state.sidebar | nodes: updated_nodes, selected_id: first_id},
         connection_statuses: updated_statuses,
         status_message: updated_status_msg
     }
@@ -320,7 +323,7 @@ defmodule Strata.UI.Handlers.Sidebar do
 
   @doc "Applies `:profiles_updated` PubSub broadcast."
   def handle_profiles_updated(state, profiles) do
-    nodes = reconcile_sidebar_profiles(state.sidebar_nodes, profiles)
+    nodes = reconcile_sidebar_profiles(state.sidebar.nodes, profiles)
 
     first_id =
       case List.first(nodes) do
@@ -328,18 +331,20 @@ defmodule Strata.UI.Handlers.Sidebar do
         n -> n.id
       end
 
+    prev_sel = state.sidebar.selected_id
+
     sel_id =
-      if state.selected_tree_node_id &&
+      if prev_sel &&
            Enum.any?(
-             Sidebar.flatten_visible_nodes(nodes, state.selected_tree_node_id),
-             &(&1.id == state.selected_tree_node_id)
+             Sidebar.flatten_visible_nodes(nodes, prev_sel),
+             &(&1.id == prev_sel)
            ) do
-        state.selected_tree_node_id
+        prev_sel
       else
         first_id
       end
 
-    %{state | sidebar_nodes: nodes, selected_tree_node_id: sel_id}
+    %{state | sidebar: %{state.sidebar | nodes: nodes, selected_id: sel_id}}
   end
 
   @doc "Returns true if `selected_item` represents an idle/offline/loading connection node."
@@ -355,7 +360,7 @@ defmodule Strata.UI.Handlers.Sidebar do
 
     placeholder_conn? =
       selected_item.type == :connection and
-        connection_node_placeholder?(state.sidebar_nodes, id)
+        connection_node_placeholder?(state.sidebar.nodes, id)
 
     placeholder_child? or placeholder_conn?
   end

@@ -268,5 +268,40 @@ defmodule Strata.UI.Components.SQLEditorTest do
       moved_up = SQLEditor.handle_key(moved_down, :up)
       assert hd(moved_up.tabs).cursor == {0, 4}
     end
+
+    test "debounces SQLLinter in terminal mode, ignores stale versions, and applies latest diagnostics" do
+      pid = "debounce_conn_#{System.unique_integer([:positive])}"
+      Strata.DataStore.put_columns_cache(pid, "public", "users", ["id", "email"])
+
+      on_exit(fn ->
+        Strata.DataStore.invalidate_connection_cache(pid)
+      end)
+
+      app =
+        App.new(focus: :editor, terminal: true)
+        |> put_in([Access.key(:tabs), Access.at(0), :profile_id], pid)
+
+      typed =
+        app
+        |> SQLEditor.handle_key({:paste, "SELECT u.missing_col FROM users u"})
+
+      tab = hd(typed.tabs)
+      assert tab.diagnostics == []
+      ed_ver = tab.editor_version
+      assert_receive {:debounced_sql_lint, "tab_1", ^ed_ver}, 500
+
+      # Stale version is ignored without rendering
+      assert {:noreply, ^typed, render?: false} =
+               App.handle_info({:debounced_sql_lint, "tab_1", ed_ver - 1}, typed)
+
+      # Matching version runs SQLLinter and bumps :editor version
+      prev_v = typed.versions.editor
+
+      assert {:noreply, linted} =
+               App.handle_info({:debounced_sql_lint, "tab_1", ed_ver}, typed)
+
+      assert linted.versions.editor == prev_v + 1
+      assert Enum.any?(hd(linted.tabs).diagnostics, &(&1.message =~ "missing_col"))
+    end
   end
 end

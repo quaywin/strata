@@ -41,8 +41,7 @@ app_mock = %{
   selected_table: "bench_users",
   datagrid_state: grid_5k,
   focus: :datagrid,
-  sidebar_nodes: [],
-  selected_tree_node_id: nil,
+  sidebar: %Strata.UI.State.SidebarState{},
   modals: []
 }
 

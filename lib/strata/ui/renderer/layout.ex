@@ -15,11 +15,26 @@ defmodule Strata.UI.Renderer.Layout do
   Computes layout grid rectangles for main UI panes based on window size `{width, height}`,
   `active_view`, and optional `[ai_panel_open: boolean()]`.
   """
-  @spec layout({pos_integer(), pos_integer()}, :table_view | :query_view, keyword()) :: map()
+  @spec layout({pos_integer(), pos_integer()}, :table_view | :query_view | :graph_view, keyword()) ::
+          map()
   def layout(window_size, active_view \\ :query_view, opts \\ [])
 
   def layout({width, height}, active_view, opts)
       when is_integer(width) and is_integer(height) do
+    ai_open? =
+      active_view == :query_view and Keyword.get(opts, :ai_panel_open, false) and
+        max(1, width - max(24, min(40, round(width * 0.25)))) >= 58
+
+    Strata.UI.Cache.fetch_latest(
+      :strata_layout_cache,
+      {width, height, active_view, ai_open?},
+      fn ->
+        compute_layout(width, height, active_view, ai_open?)
+      end
+    )
+  end
+
+  defp compute_layout(width, height, active_view, ai_open?) do
     footer_height = 1
     content_height = max(1, height - footer_height)
 
@@ -29,19 +44,19 @@ defmodule Strata.UI.Renderer.Layout do
     right_body_height = max(1, content_height - tab_bar_height)
     right_body_y = tab_bar_height
 
-    ai_open? =
-      active_view == :query_view and Keyword.get(opts, :ai_panel_open, false) and
-        right_width >= 58
-
-    {editor_height, datagrid_height, datagrid_y} =
+    {editor_height, datagrid_height, datagrid_y, graph_area} =
       case active_view do
+        :graph_view ->
+          {0, 0, right_body_y,
+           %{x: sidebar_width, y: right_body_y, width: right_width, height: right_body_height}}
+
         :table_view ->
-          {0, right_body_height, right_body_y}
+          {0, right_body_height, right_body_y, nil}
 
         _ ->
           eh = max(3, round(right_body_height * 0.40))
           dh = max(1, right_body_height - eh)
-          {eh, dh, right_body_y + eh}
+          {eh, dh, right_body_y + eh, nil}
       end
 
     {editor_width, ai_panel} =
@@ -77,6 +92,7 @@ defmodule Strata.UI.Renderer.Layout do
         width: right_width,
         height: datagrid_height
       },
+      graph: graph_area,
       ai_panel: ai_panel,
       footer: %{
         x: 0,
@@ -88,14 +104,14 @@ defmodule Strata.UI.Renderer.Layout do
   end
 
   @doc """
-  Computes layout grid rectangles from the current `app` state (including `ai_panel_open`).
+  Computes layout grid rectangles from the current `app` state (including `ai.panel_open`).
   """
   @spec layout_for(map()) :: map()
   def layout_for(app) do
     layout(
       Map.get(app, :window_size, {120, 40}),
       Map.get(app, :active_view, :query_view),
-      ai_panel_open: Map.get(app, :ai_panel_open, false)
+      ai_panel_open: get_in(app, [:ai, :panel_open]) == true
     )
   end
 
@@ -239,7 +255,7 @@ defmodule Strata.UI.Renderer.Layout do
           inspector_area: rect() | nil
         }
   def datagrid_areas(area, app) do
-    filter_open? = Map.get(app, :filter_bar_open, false) and area.height >= 7
+    filter_open? = get_in(app, [:filter_bar, :open]) == true and area.height >= 7
 
     {filter_area, body_area} =
       if filter_open? do
@@ -250,7 +266,7 @@ defmodule Strata.UI.Renderer.Layout do
         {nil, area}
       end
 
-    inspector_open? = Map.get(app, :inspector_open, false) and body_area.width >= 56
+    inspector_open? = get_in(app, [:inspector, :open]) == true and body_area.width >= 56
 
     {grid_area, inspector_area} =
       if inspector_open? do

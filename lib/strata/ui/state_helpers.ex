@@ -6,7 +6,7 @@ defmodule Strata.UI.StateHelpers do
 
   alias Strata.UI.Components.{AIChatPanel, ConfirmModal, DataGrid, Sidebar}
   alias Strata.UI.Renderer
-  alias Strata.UI.State.{QueryTab, TableTab, Versions}
+  alias Strata.UI.State.{FilterBarState, InspectorState, QueryTab, TableTab, Versions}
 
   @doc "Returns the currently active tab map, or `nil`."
   def active_tab(%{tabs: tabs, active_tab_id: active_id}) do
@@ -42,20 +42,25 @@ defmodule Strata.UI.StateHelpers do
       datagrid_state: Keyword.get(opts, :datagrid_state),
       structure_restore_grid: Keyword.get(opts, :structure_restore_grid),
       active_filter: Keyword.get(opts, :active_filter),
-      filter_bar_open: Keyword.get(opts, :filter_bar_open, false),
-      filter_bar_focused: Keyword.get(opts, :filter_bar_focused, false),
-      filter_bar_transient: Keyword.get(opts, :filter_bar_transient, false),
-      filter_bar_focus_part: Keyword.get(opts, :filter_bar_focus_part, :value),
-      filter_bar_col: Keyword.get(opts, :filter_bar_col, "* All"),
-      filter_bar_op: Keyword.get(opts, :filter_bar_op, :contains),
-      filter_bar_text: Keyword.get(opts, :filter_bar_text, ""),
-      filter_dropdown: nil,
-      filter_dropdown_idx: 0,
-      filter_dropdown_search: "",
-      inspector_open: Keyword.get(opts, :inspector_open, false),
-      inspector_value_scroll: Keyword.get(opts, :inspector_value_scroll, 0),
-      inspector_summary_scroll: Keyword.get(opts, :inspector_summary_scroll, 0),
-      inspector_format: Keyword.get(opts, :inspector_format, :auto)
+      filter_bar:
+        Keyword.get(opts, :filter_bar) ||
+          %FilterBarState{
+            open: Keyword.get(opts, :filter_bar_open, false),
+            focused: Keyword.get(opts, :filter_bar_focused, false),
+            transient: Keyword.get(opts, :filter_bar_transient, false),
+            focus_part: Keyword.get(opts, :filter_bar_focus_part, :value),
+            col: Keyword.get(opts, :filter_bar_col, "* All"),
+            op: Keyword.get(opts, :filter_bar_op, :contains),
+            text: Keyword.get(opts, :filter_bar_text, "")
+          },
+      inspector:
+        Keyword.get(opts, :inspector) ||
+          %InspectorState{
+            open: Keyword.get(opts, :inspector_open, false),
+            value_scroll: Keyword.get(opts, :inspector_value_scroll, 0),
+            summary_scroll: Keyword.get(opts, :inspector_summary_scroll, 0),
+            format: Keyword.get(opts, :inspector_format, :auto)
+          }
     }
   end
 
@@ -87,10 +92,14 @@ defmodule Strata.UI.StateHelpers do
           prefix: ""
         }),
       datagrid_state: Keyword.get(opts, :datagrid_state),
-      inspector_open: Keyword.get(opts, :inspector_open, false),
-      inspector_value_scroll: Keyword.get(opts, :inspector_value_scroll, 0),
-      inspector_summary_scroll: Keyword.get(opts, :inspector_summary_scroll, 0),
-      inspector_format: Keyword.get(opts, :inspector_format, :auto)
+      inspector:
+        Keyword.get(opts, :inspector) ||
+          %InspectorState{
+            open: Keyword.get(opts, :inspector_open, false),
+            value_scroll: Keyword.get(opts, :inspector_value_scroll, 0),
+            summary_scroll: Keyword.get(opts, :inspector_summary_scroll, 0),
+            format: Keyword.get(opts, :inspector_format, :auto)
+          }
     }
   end
 
@@ -147,10 +156,7 @@ defmodule Strata.UI.StateHelpers do
           base =
             Map.merge(tab, %{
               datagrid_state: app.datagrid_state,
-              inspector_open: app.inspector_open,
-              inspector_value_scroll: app.inspector_value_scroll,
-              inspector_summary_scroll: app.inspector_summary_scroll,
-              inspector_format: app.inspector_format
+              inspector: app.inspector
             })
 
           if kind == :table do
@@ -160,16 +166,7 @@ defmodule Strata.UI.StateHelpers do
               table_request_id: app.table_request_id,
               structure_restore_grid: app.structure_restore_grid,
               active_filter: app.active_filter,
-              filter_bar_open: app.filter_bar_open,
-              filter_bar_focused: app.filter_bar_focused,
-              filter_bar_transient: app.filter_bar_transient,
-              filter_bar_focus_part: app.filter_bar_focus_part,
-              filter_bar_col: app.filter_bar_col,
-              filter_bar_op: app.filter_bar_op,
-              filter_bar_text: app.filter_bar_text,
-              filter_dropdown: app.filter_dropdown,
-              filter_dropdown_idx: app.filter_dropdown_idx,
-              filter_dropdown_search: app.filter_dropdown_search
+              filter_bar: app.filter_bar
             })
           else
             base
@@ -183,30 +180,54 @@ defmodule Strata.UI.StateHelpers do
   end
 
   @doc "Hydrates top-level `app` fields from the given `tab`."
-  def hydrate_tab(app, tab) do
+  def hydrate_tab(app, tab, opts \\ []) do
     kind = Map.get(tab, :kind, :query)
     view = if kind == :table, do: :table_view, else: :query_view
+
+    preserve_graph? =
+      Keyword.get(opts, :preserve_graph?, false) and app.active_view == :graph_view
+
+    next_view = if preserve_graph?, do: :graph_view, else: view
 
     base = %{
       app
       | active_tab_id: tab.id,
-        active_view: view,
+        active_view: next_view,
         datagrid_state: Map.get(tab, :datagrid_state),
-        inspector_open: Map.get(tab, :inspector_open, false),
-        inspector_value_scroll: Map.get(tab, :inspector_value_scroll, 0),
-        inspector_summary_scroll: Map.get(tab, :inspector_summary_scroll, 0),
-        inspector_format: Map.get(tab, :inspector_format, :auto),
+        inspector:
+          Map.get(tab, :inspector) ||
+            %InspectorState{
+              open: Map.get(tab, :inspector_open, false),
+              value_scroll: Map.get(tab, :inspector_value_scroll, 0),
+              summary_scroll: Map.get(tab, :inspector_summary_scroll, 0),
+              format: Map.get(tab, :inspector_format, :auto)
+            },
         inline_input_ref: nil,
-        drag_anchor: nil,
-        text_selection: nil,
-        selection_screen: nil,
-        selection_bounds: nil
+        selection: %Strata.UI.State.SelectionState{}
     }
 
     if kind == :table do
-      f_text = Map.get(tab, :filter_bar_text, "")
-      if base.filter_bar_ref, do: ExRatatui.text_input_set_value(base.filter_bar_ref, f_text)
-      next_focus = if base.focus == :ai_panel, do: :datagrid, else: base.focus
+      tab_fb =
+        Map.get(tab, :filter_bar) ||
+          %FilterBarState{
+            open: Map.get(tab, :filter_bar_open, false),
+            focused: Map.get(tab, :filter_bar_focused, false),
+            transient: Map.get(tab, :filter_bar_transient, false),
+            focus_part: Map.get(tab, :filter_bar_focus_part, :value),
+            col: Map.get(tab, :filter_bar_col, "* All"),
+            op: Map.get(tab, :filter_bar_op, :contains),
+            text: Map.get(tab, :filter_bar_text, "")
+          }
+
+      f_text = tab_fb.text || ""
+      if base.filter_bar.ref, do: ExRatatui.text_input_set_value(base.filter_bar.ref, f_text)
+
+      next_focus =
+        cond do
+          preserve_graph? -> base.focus
+          base.focus in [:ai_panel, :graph] -> :datagrid
+          true -> base.focus
+        end
 
       %{
         base
@@ -216,42 +237,97 @@ defmodule Strata.UI.StateHelpers do
           table_request_id: Map.get(tab, :table_request_id),
           structure_restore_grid: Map.get(tab, :structure_restore_grid),
           active_filter: Map.get(tab, :active_filter),
-          filter_bar_open: Map.get(tab, :filter_bar_open, false),
-          filter_bar_focused: Map.get(tab, :filter_bar_focused, false),
-          filter_bar_transient: Map.get(tab, :filter_bar_transient, false),
-          filter_bar_focus_part: Map.get(tab, :filter_bar_focus_part, :value),
-          filter_bar_col: Map.get(tab, :filter_bar_col, "* All"),
-          filter_bar_op: Map.get(tab, :filter_bar_op, :contains),
-          filter_bar_text: f_text,
-          filter_dropdown: Map.get(tab, :filter_dropdown),
-          filter_dropdown_idx: Map.get(tab, :filter_dropdown_idx, 0),
-          filter_dropdown_search: Map.get(tab, :filter_dropdown_search, "")
+          filter_bar: %{
+            tab_fb
+            | ref: base.filter_bar.ref,
+              history: base.filter_bar.history,
+              history_idx: nil,
+              history_draft: nil,
+              text: f_text
+          }
       }
     else
       msgs = Map.get(tab, :ai_messages, [])
 
+      next_focus =
+        cond do
+          preserve_graph? -> base.focus
+          base.focus == :graph -> :editor
+          true -> base.focus
+        end
+
       %{
         base
-        | selected_table: nil,
+        | focus: next_focus,
+          selected_table: nil,
           selected_schema: nil,
           table_request_id: nil,
           structure_restore_grid: nil,
           active_filter: nil,
-          filter_bar_open: false,
-          filter_bar_focused: false,
-          filter_bar_transient: false,
-          filter_bar_focus_part: :value,
-          filter_bar_col: "* All",
-          filter_bar_op: :contains,
-          filter_bar_text: "",
-          filter_dropdown: nil,
-          filter_dropdown_idx: 0,
-          filter_dropdown_search: "",
-          ai_selected_msg_idx: if(msgs == [], do: nil, else: length(msgs) - 1)
+          filter_bar: %FilterBarState{
+            ref: base.filter_bar.ref,
+            history: base.filter_bar.history
+          },
+          ai: %{base.ai | selected_msg_idx: if(msgs == [], do: nil, else: length(msgs) - 1)}
       }
       |> sync_ai_panel_scroll_to_bottom()
     end
   end
+
+  @doc """
+  Atomically updates fields on both the active tab in `app.tabs` and their
+  top-level mirror fields on `app`, eliminating two-way state drift.
+  """
+  def put_active_tab_fields(app, attrs) when is_map(attrs) do
+    active_id = app.active_tab_id
+
+    updated_tabs =
+      if is_binary(active_id) do
+        Enum.map(app.tabs, fn tab ->
+          if tab.id == active_id do
+            tab_attrs =
+              if Map.get(tab, :kind, :query) == :table do
+                Map.take(attrs, [
+                  :datagrid_state,
+                  :inspector,
+                  :table_request_id,
+                  :structure_restore_grid,
+                  :active_filter,
+                  :filter_bar
+                ])
+              else
+                Map.take(attrs, [:datagrid_state, :inspector])
+              end
+
+            if map_size(tab_attrs) > 0, do: Map.merge(tab, tab_attrs), else: tab
+          else
+            tab
+          end
+        end)
+      else
+        app.tabs
+      end
+
+    app =
+      app
+      |> Map.merge(attrs)
+      |> Map.put(:tabs, updated_tabs)
+
+    app = if Map.has_key?(attrs, :datagrid_state), do: bump_version(app, :grid), else: app
+    app = if Map.has_key?(attrs, :inspector), do: bump_version(app, :inspector), else: app
+    if Map.has_key?(attrs, :filter_bar), do: bump_version(app, :filter), else: app
+  end
+
+  @doc "Updates `datagrid_state` atomically on both `app` and the active tab."
+  def put_active_grid(app, grid), do: put_active_tab_fields(app, %{datagrid_state: grid})
+
+  @doc "Updates `inspector` atomically on both `app` and the active tab."
+  def put_active_inspector(app, inspector),
+    do: put_active_tab_fields(app, %{inspector: inspector})
+
+  @doc "Updates `filter_bar` atomically on both `app` and the active tab."
+  def put_active_filter_bar(app, filter_bar),
+    do: put_active_tab_fields(app, %{filter_bar: filter_bar})
 
   @doc "Updates a tab in `app.tabs` by `tab_id` and re-hydrates if it is currently active."
   def update_tab_by_id(app, tab_id, fun) do
@@ -271,7 +347,7 @@ defmodule Strata.UI.StateHelpers do
         app = %{app | tabs: updated_tabs} |> bump_version(:grid)
 
         if app.active_tab_id == tab_id do
-          hydrate_tab(app, updated_tab)
+          hydrate_tab(app, updated_tab, preserve_graph?: true)
         else
           app
         end
@@ -405,7 +481,7 @@ defmodule Strata.UI.StateHelpers do
         persisted.tabs,
         persisted.active_tab_id,
         app.closed_tabs,
-        ai_panel_open: app.ai_panel_open
+        ai_panel_open: app.ai.panel_open
       )
     end
 
@@ -427,7 +503,7 @@ defmodule Strata.UI.StateHelpers do
         persisted.tabs,
         persisted.active_tab_id,
         app.closed_tabs,
-        ai_panel_open: app.ai_panel_open
+        ai_panel_open: app.ai.panel_open
       )
     end
 
@@ -440,15 +516,18 @@ defmodule Strata.UI.StateHelpers do
 
     case Map.get(areas, :ai_panel) do
       %{} = ai_area ->
-        %{history_area: hist_area} = AIChatPanel.areas(ai_area, input_text: app.ai_input_text)
+        %{history_area: hist_area} = AIChatPanel.areas(ai_area, input_text: app.ai.input_text)
         tab = active_tab(app)
         data = AIChatPanel.history_data(app, tab, hist_area)
         msgs = (tab && Map.get(tab, :ai_messages, [])) || []
 
         %{
           app
-          | ai_history_scroll: data.max_scroll,
-            ai_selected_msg_idx: if(msgs == [], do: nil, else: length(msgs) - 1)
+          | ai: %{
+              app.ai
+              | history_scroll: data.max_scroll,
+                selected_msg_idx: if(msgs == [], do: nil, else: length(msgs) - 1)
+            }
         }
 
       nil ->

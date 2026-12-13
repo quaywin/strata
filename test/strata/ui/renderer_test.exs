@@ -2,6 +2,7 @@ defmodule Strata.UI.RendererTest do
   use ExUnit.Case, async: true
 
   alias Strata.UI.App
+  alias Strata.UI.Components.DataGrid
   alias Strata.UI.Renderer
 
   describe "Layout partitioning" do
@@ -167,7 +168,7 @@ defmodule Strata.UI.RendererTest do
                  App.render(filter_and_inspector_app, large_frame)
                )
 
-      sort_focused_app = %{filter_and_inspector_app | filter_bar_focus_part: :sort}
+      sort_focused_app = put_in(filter_and_inspector_app.filter_bar.focus_part, :sort)
 
       assert :ok ==
                ExRatatui.CellSession.draw(
@@ -175,10 +176,24 @@ defmodule Strata.UI.RendererTest do
                  App.render(sort_focused_app, large_frame)
                )
 
-      dd_col_app = %{filter_and_inspector_app | filter_dropdown: :column, filter_dropdown_idx: 0}
+      dd_col_app =
+        %{
+          filter_and_inspector_app
+          | filter_bar: %{
+              filter_and_inspector_app.filter_bar
+              | dropdown: :column,
+                dropdown_idx: 0
+            }
+        }
+
       assert :ok == ExRatatui.CellSession.draw(large_session, App.render(dd_col_app, large_frame))
 
-      dd_op_app = %{filter_and_inspector_app | filter_dropdown: :op, filter_dropdown_idx: 2}
+      dd_op_app =
+        %{
+          filter_and_inspector_app
+          | filter_bar: %{filter_and_inspector_app.filter_bar | dropdown: :op, dropdown_idx: 2}
+        }
+
       assert :ok == ExRatatui.CellSession.draw(large_session, App.render(dd_op_app, large_frame))
 
       sp_app = App.open_sort_picker(staged_app)
@@ -240,7 +255,7 @@ defmodule Strata.UI.RendererTest do
         Renderer.datagrid_areas(Renderer.layout({120, 30}, :table_view).datagrid, bottom_app)
 
       insp_data = Renderer.inspector_data(bottom_app, long_grid, long_grid.rows, ia)
-      scrolled_bottom = %{bottom_app | inspector_value_scroll: insp_data.max_value_scroll}
+      scrolled_bottom = put_in(bottom_app.inspector.value_scroll, insp_data.max_value_scroll)
 
       sb_widgets =
         Renderer.render(scrolled_bottom)
@@ -382,27 +397,27 @@ defmodule Strata.UI.RendererTest do
 
       modals = [
         {ConnectionModal.new(focused_field: :save_button),
-         ["[⚡ Test Connection]", "[ Save (Ctrl+S) ]", "[ Cancel (Esc) ]"]},
+         ["[⚡ Test Connection]", "[ Save (ctrl+s) ]", "[ Cancel (esc) ]"]},
         {ConnectionModal.new(
            ssh_mode: :manual,
            ssh_host: "bastion.io",
            focused_field: :ssh_host
-         ), ["[⚡ Test Connection]", "[ Save (Ctrl+S) ]", "[ Cancel (Esc) ]"]},
+         ), ["[⚡ Test Connection]", "[ Save (ctrl+s) ]", "[ Cancel (esc) ]"]},
         {AISettingsModal.new(focused_field: :test_button),
-         ["[⚡ Test AI CLI]", "[ Save (Ctrl+S) ]", "[ Cancel (Esc) ]"]},
+         ["[⚡ Test AI CLI]", "[ Save (ctrl+s) ]", "[ Cancel (esc) ]"]},
         {ExportModal.new(focused_field: :export_button), ["[ Export Data ]", "[ Cancel ]"]},
         {UpdateModal.new(focused_field: :check_button),
-         ["[🔄 Check for Updates]", "[ Close (Esc) ]"]},
+         ["[🔄 Check for Updates]", "[ Close (esc) ]"]},
         {Strata.UI.Components.ConfirmModal.new(
            kind: :close_dirty_tab,
            tab_name: "users",
            dirty_count: 2
-         ), ["[ Discard & Close ]", "[ Save & Close ]", "[ Cancel (Esc) ]"]},
+         ), ["[ Discard & Close ]", "[ Save & Close ]", "[ Cancel (esc) ]"]},
         {Strata.UI.Components.ConfirmModal.new(
            kind: :refresh_dirty_table,
            tab_name: "orders",
            dirty_count: 1
-         ), ["[ Discard & Refresh ]", "[ Save & Refresh ]", "[ Cancel (Esc) ]"]}
+         ), ["[ Discard & Refresh ]", "[ Save & Refresh ]", "[ Cancel (esc) ]"]}
       ]
 
       Enum.each(modals, fn {modal, expected_labels} ->
@@ -448,7 +463,7 @@ defmodule Strata.UI.RendererTest do
       assert length(select_lines) >= 2
 
       assert Enum.any?(export_para.text, fn line ->
-               Enum.any?(line.spans, &String.contains?(&1.content, "▾  Enter/←/→"))
+               Enum.any?(line.spans, &String.contains?(&1.content, "▾  enter/←/→"))
              end)
     end
 
@@ -470,6 +485,43 @@ defmodule Strata.UI.RendererTest do
       assert Enum.any?(dd_list.items, &(&1 == "mysql"))
       assert dd_rect.width >= 20
       assert :ok == ExRatatui.CellSession.draw(session, App.render(app, frame))
+    end
+
+    test "DataGrid renderer ellipsizes truncated cell text without truncating wide cells that fit" do
+      cols = ["id", "payload"]
+      long_text = String.duplicate("x", 90)
+      grid = DataGrid.new(cols, [[1, long_text]])
+
+      app =
+        App.new(
+          window_size: {80, 20},
+          active_view: :table_view,
+          focus: :datagrid,
+          datagrid_state: grid
+        )
+
+      {table_widget, _rect} =
+        Renderer.render(app)
+        |> Enum.find(fn {w, _r} -> is_struct(w, ExRatatui.Widgets.Table) end)
+
+      [[id_span, payload_span]] = table_widget.rows
+      assert id_span.content == "1"
+      assert String.ends_with?(payload_span.content, "…")
+
+      # Staged edited cell in a narrow grid is also ellipsized within render_w
+      staged_grid =
+        DataGrid.new(["id", "payload", "extra"], [[1, long_text, "short"]])
+        |> DataGrid.stage_cell_edit(0, 1, String.duplicate("y", 90))
+
+      staged_app = %{app | datagrid_state: staged_grid}
+
+      {staged_table, _} =
+        Renderer.render(staged_app)
+        |> Enum.find(fn {w, _r} -> is_struct(w, ExRatatui.Widgets.Table) end)
+
+      [[_sid, edited_span, _sextra]] = staged_table.rows
+      assert String.starts_with?(edited_span.content, "* ")
+      assert String.ends_with?(edited_span.content, "…")
     end
   end
 end

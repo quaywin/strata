@@ -200,7 +200,7 @@ defmodule Strata.UI.Components.AIChatPanel do
     viewport_h = max(1, history_area.height - 2)
 
     selected_idx =
-      case Map.get(app, :ai_selected_msg_idx) do
+      case get_in(app, [:ai, :selected_msg_idx]) do
         idx when is_integer(idx) and messages != [] ->
           max(0, min(length(messages) - 1, idx))
 
@@ -228,13 +228,13 @@ defmodule Strata.UI.Components.AIChatPanel do
             Span.new("Tips:", style: %Style{fg: :cyan, modifiers: [:bold]})
           ]),
           Line.new([
-            Span.new("• Enter in Ask box sends request", style: %Style{fg: :gray})
+            Span.new("• enter in Ask box sends request", style: %Style{fg: :gray})
           ]),
           Line.new([
             Span.new("• ↑ jumps to past AI turns", style: %Style{fg: :gray})
           ]),
           Line.new([
-            Span.new("• Enter/Click turn re-applies SQL", style: %Style{fg: :gray})
+            Span.new("• enter/click turn re-applies SQL", style: %Style{fg: :gray})
           ])
         ]
 
@@ -243,7 +243,7 @@ defmodule Strata.UI.Components.AIChatPanel do
         messages
         |> Enum.with_index()
         |> Enum.reduce({[], [], 0}, fn {msg, idx}, {acc_lines, acc_ranges, line_cursor} ->
-          selected? = idx == selected_idx and Map.get(app, :ai_panel_focus) == :history
+          selected? = idx == selected_idx and get_in(app, [:ai, :panel_focus]) == :history
           applied? = is_binary(applied_id) and Map.get(msg, :id) == applied_id
           last? = idx == length(messages) - 1
 
@@ -259,7 +259,13 @@ defmodule Strata.UI.Components.AIChatPanel do
     lines = Enum.reverse(rev_lines)
     turn_ranges = Enum.reverse(rev_ranges)
     max_scroll = max(0, total_lines - viewport_h)
-    raw_scroll = Map.get(app, :ai_history_scroll, max_scroll)
+
+    raw_scroll =
+      case get_in(app, [:ai, :history_scroll]) do
+        s when is_integer(s) -> s
+        _ -> max_scroll
+      end
+
     scroll_top = max(0, min(raw_scroll, max_scroll))
 
     %{
@@ -308,10 +314,10 @@ defmodule Strata.UI.Components.AIChatPanel do
   @spec render(map(), map(), map()) :: [{term(), map()}]
   def render(app, tab, ai_area) do
     %{history_area: hist_area, input_area: inp_area} =
-      areas(ai_area, input_text: Map.get(app, :ai_input_text, ""))
+      areas(ai_area, input_text: get_in(app, [:ai, :input_text]) || "")
 
     panel_focused? = Map.get(app, :focus) == :ai_panel
-    sub_focus = Map.get(app, :ai_panel_focus, :input)
+    sub_focus = get_in(app, [:ai, :panel_focus]) || :input
     tab_name = (tab && Map.get(tab, :name)) || "SQL"
     messages = (tab && Map.get(tab, :ai_messages, [])) || []
 
@@ -325,7 +331,7 @@ defmodule Strata.UI.Components.AIChatPanel do
 
     hist_title =
       if panel_focused? and sub_focus == :history do
-        " ✨ AI CHAT · #{tab_name}#{count_badge} [↑/↓ Pick · Enter Apply] "
+        " ✨ AI CHAT · #{tab_name}#{count_badge} [↑/↓ pick · enter apply] "
       else
         " ✨ AI CHAT · #{tab_name}#{count_badge} "
       end
@@ -375,18 +381,18 @@ defmodule Strata.UI.Components.AIChatPanel do
         String.trim(tab.last_query_error) != ""
 
     rects = input_rects(inp_area)
-    running? = Map.get(app, :ai_request) != nil
-    raw_input = Map.get(app, :ai_input_text, "") || ""
-    cursor_pos = Map.get(app, :ai_input_cursor, String.length(raw_input))
+    running? = get_in(app, [:ai, :request]) != nil
+    raw_input = get_in(app, [:ai, :input_text]) || ""
+    cursor_pos = get_in(app, [:ai, :input_cursor]) || String.length(raw_input)
 
     border_fg = if focused?, do: :yellow, else: :cyan
 
     title =
       cond do
-        running? -> " ⏳ Thinking... (Esc Cancel) "
-        focused? and has_error? -> " 💬 Ask AI (Enter Send · Ctrl+F Fix Err) "
-        focused? -> " 💬 Ask AI (Enter Send · Shift+Enter ↵) "
-        true -> " 💬 Ask AI (Ctrl+O Focus) "
+        running? -> " ⏳ Thinking... (esc cancel) "
+        focused? and has_error? -> " 💬 Ask AI (enter send · ctrl+f fix err) "
+        focused? -> " 💬 Ask AI (enter send · alt+enter ↵) "
+        true -> " 💬 Ask AI (ctrl+o focus) "
       end
 
     outer_block =
@@ -405,7 +411,7 @@ defmodule Strata.UI.Components.AIChatPanel do
         rects.text_rect.height,
         focused?,
         running?,
-        Map.get(app, :ai_pastes, %{})
+        get_in(app, [:ai, :pastes]) || %{}
       )
 
     text_widget =
@@ -519,7 +525,7 @@ defmodule Strata.UI.Components.AIChatPanel do
                 Span.new(" ★ Applied ", style: %Style{fg: :black, bg: :green, modifiers: [:bold]})
 
               selected? ->
-                Span.new(" Enter: Apply ",
+                Span.new(" enter: apply ",
                   style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]}
                 )
 

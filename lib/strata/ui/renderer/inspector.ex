@@ -35,7 +35,7 @@ defmodule Strata.UI.Renderer.Inspector do
     v_area = data.areas.value_area
     s_area = data.areas.summary_area
 
-    v_scroll = min(Map.get(app, :inspector_value_scroll, 0) || 0, data.max_value_scroll)
+    v_scroll = min(get_in(app, [:inspector, :value_scroll]) || 0, data.max_value_scroll)
 
     v_visible_metas =
       data.value_line_metas |> Enum.drop(v_scroll) |> Enum.take(data.val_viewport_h)
@@ -47,10 +47,16 @@ defmodule Strata.UI.Renderer.Inspector do
         do: " #{v_scroll + 1}/#{length(data.value_lines)}",
         else: ""
 
+    fk_hint =
+      case data.fk_target do
+        %{table: ref_t, column: ref_c} -> " 🔗→#{ref_t}.#{ref_c} [t]"
+        _ -> ""
+      end
+
     value_widget = %ExRatatui.Widgets.Paragraph{
       text: v_visible,
       block: %ExRatatui.Widgets.Block{
-        title: " 🔍 #{data.col_name} [#{data.fmt_badge}]#{v_scroll_hint} [I/Esc] ",
+        title: " 🔍 #{data.col_name} [#{data.fmt_badge}]#{v_scroll_hint}#{fk_hint} [p/esc] ",
         borders: [:all],
         border_type: :rounded,
         border_style: %Style{fg: :cyan}
@@ -84,7 +90,7 @@ defmodule Strata.UI.Renderer.Inspector do
   defp render_summary_panel(_app, _data, nil), do: []
 
   defp render_summary_panel(app, data, s_area) do
-    s_scroll = min(Map.get(app, :inspector_summary_scroll, 0) || 0, data.max_summary_scroll)
+    s_scroll = min(get_in(app, [:inspector, :summary_scroll]) || 0, data.max_summary_scroll)
     s_visible = data.summary_lines |> Enum.drop(s_scroll) |> Enum.take(data.sum_viewport_h)
     s_rect = Layout.to_rect(s_area)
 
@@ -129,13 +135,14 @@ defmodule Strata.UI.Renderer.Inspector do
     raw_cell = Enum.at(row_vals, c_idx, nil)
     col_name = Enum.at(grid.columns, c_idx, "Cell")
     max_line_w = max(8, i_area.width - 3)
-    fmt = Map.get(app, :inspector_format, :auto)
+    fmt = get_in(app, [:inspector, :format]) || :auto
 
     {value_metas, fmt_badge} =
       cached_inspector_value_lines(raw_cell, col_name, r_idx, fmt, max_line_w)
 
     value_lines = Enum.map(value_metas, & &1.line)
     summary_lines = cached_inspector_summary_lines(grid.columns, row_vals, c_idx, max_line_w)
+    fk_target = Map.get(Map.get(grid, :foreign_keys) || %{}, col_name)
 
     val_vp = max(1, areas.value_area.height - 2)
     sum_vp = if areas.summary_area, do: max(1, areas.summary_area.height - 2), else: 1
@@ -143,6 +150,7 @@ defmodule Strata.UI.Renderer.Inspector do
     %{
       areas: areas,
       col_name: col_name,
+      fk_target: fk_target,
       fmt_badge: fmt_badge,
       row_idx: r_idx,
       total_rows: total_rows,

@@ -14,29 +14,44 @@ defmodule Strata.UI.Renderer.Editor do
   """
   def render_with_meta(app, area) do
     if area.height > 0 do
-      editor_chunk = SQLEditor.render(app, area)
       fg = if app.focus == :editor, do: :yellow, else: :cyan
       body_rect = Layout.to_rect(area)
-
-      active_tab = Map.get(editor_chunk, :active_tab)
-      viewport_h = max(1, area.height - 2)
-      total_v_lines = length(editor_chunk.lines)
-      max_top = max(0, total_v_lines - viewport_h)
-      scroll_top = SQLEditor.effective_scroll_top(active_tab, area)
-
-      visible_lines =
-        editor_chunk.lines
-        |> Enum.drop(scroll_top)
-        |> Enum.take(viewport_h)
-
       editor_focused? = app.focus == :editor and not Map.get(app, :selection_capture?, false)
-      diagnostics = Map.get(editor_chunk, :diagnostics, [])
-      diags_by_row = Enum.group_by(diagnostics, & &1.line)
+      active_tab = Enum.find(app.tabs, &(&1.id == app.active_tab_id))
+      ed_ver = get_in(app, [:versions, :editor]) || 0
+      tab_ed_ver = (active_tab && Map.get(active_tab, :editor_version, 0)) || 0
 
-      styled_lines =
-        Enum.map(visible_lines, fn line_info ->
-          row_diags = Map.get(diags_by_row, line_info.logical_row, [])
-          build_highlighted_sql_line(line_info, editor_focused?, row_diags)
+      cache_key =
+        {ed_ver, tab_ed_ver, active_tab && active_tab.id, active_tab && active_tab.content,
+         active_tab && active_tab.cursor, active_tab && Map.get(active_tab, :scroll_offset),
+         active_tab && Map.get(active_tab, :diagnostics, []),
+         active_tab && Map.get(active_tab, :completion), editor_focused?, area.width, area.height}
+
+      {editor_chunk, styled_lines, visible_lines, total_v_lines, viewport_h, max_top, scroll_top,
+       diagnostics} =
+        Strata.UI.Cache.fetch_latest(:strata_editor_lines_cache, cache_key, fn ->
+          chunk = SQLEditor.render(app, area)
+          tab_ref = Map.get(chunk, :active_tab)
+          vp_h = max(1, area.height - 2)
+          tot_v = length(chunk.lines)
+          m_top = max(0, tot_v - vp_h)
+          s_top = SQLEditor.effective_scroll_top(tab_ref, area)
+
+          vis_lines =
+            chunk.lines
+            |> Enum.drop(s_top)
+            |> Enum.take(vp_h)
+
+          diags = Map.get(chunk, :diagnostics, [])
+          diags_by_row = Enum.group_by(diags, & &1.line)
+
+          s_lines =
+            Enum.map(vis_lines, fn line_info ->
+              row_diags = Map.get(diags_by_row, line_info.logical_row, [])
+              build_highlighted_sql_line(line_info, editor_focused?, row_diags)
+            end)
+
+          {chunk, s_lines, vis_lines, tot_v, vp_h, m_top, s_top, diags}
         end)
 
       editor_title = build_editor_title(app, diagnostics)
@@ -184,7 +199,7 @@ defmodule Strata.UI.Renderer.Editor do
       case ai_rect do
         %{} = r ->
           ai_style =
-            if Map.get(app, :ai_panel_open, false) do
+            if get_in(app, [:ai, :panel_open]) == true do
               %Style{fg: :black, bg: :magenta, modifiers: [:bold]}
             else
               %Style{fg: :magenta, bg: :black, modifiers: [:bold]}

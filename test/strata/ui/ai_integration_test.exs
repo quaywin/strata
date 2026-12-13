@@ -58,7 +58,11 @@ defmodule Strata.UI.AIIntegrationTest do
       assert layout.datagrid.width == layout.editor.width + layout.ai_panel.width
 
       app =
-        App.new(window_size: {120, 40}, ai_panel_open: true, focus: :ai_panel)
+        App.new(
+          window_size: {120, 40},
+          ai: %Strata.UI.State.AIState{panel_open: true},
+          focus: :ai_panel
+        )
         |> put_in([Access.key(:tabs), Access.at(0), :ai_messages], [
           %{
             id: "m1",
@@ -117,9 +121,9 @@ defmodule Strata.UI.AIIntegrationTest do
 
       # Clicking [AI] at bottom of SQL editor opens the Right AI Chat Panel and focuses input
       opened = App.handle_mouse(app, {:click, ai_rect.x + 1, ai_rect.y})
-      assert opened.ai_panel_open == true
+      assert opened.ai.panel_open == true
       assert opened.focus == :ai_panel
-      assert opened.ai_panel_focus == :input
+      assert opened.ai.panel_focus == :input
 
       # Typing includes 'q', '?', '1' and Shift+Enter inserts newline without submitting
       {:noreply, typed_nl} =
@@ -132,8 +136,8 @@ defmodule Strata.UI.AIIntegrationTest do
         |> App.handle_key("1")
         |> App.handle_key("?")
 
-      assert typed_nl.ai_input_text == "\n"
-      assert typed.ai_input_text == "q\n1?"
+      assert typed_nl.ai.input_text == "\n"
+      assert typed.ai.input_text == "q\n1?"
 
       # Cycle focus includes :ai_panel
       assert App.cycle_focus(%{typed | focus: :datagrid}, :next).focus == :ai_panel
@@ -157,7 +161,12 @@ defmodule Strata.UI.AIIntegrationTest do
               }
             ]
         end)
-        |> Map.put(:ai_request, %{id: req1, pid: self(), tab_id: tab_id, msg_id: "m1"})
+        |> put_in([Access.key(:ai), Access.key(:request)], %{
+          id: req1,
+          pid: self(),
+          tab_id: tab_id,
+          msg_id: "m1"
+        })
 
       # Regression check: :throbber_tick must not crash when datagrid_state is nil during AI request
       {:noreply, ticked} = App.handle_info(:throbber_tick, %{pending1 | datagrid_state: nil})
@@ -201,7 +210,12 @@ defmodule Strata.UI.AIIntegrationTest do
               }
             ]
         end)
-        |> Map.put(:ai_request, %{id: req2, pid: self(), tab_id: tab_id, msg_id: "m2"})
+        |> put_in([Access.key(:ai), Access.key(:request)], %{
+          id: req2,
+          pid: self(),
+          tab_id: tab_id,
+          msg_id: "m2"
+        })
 
       {:noreply, after_turn2} =
         App.handle_info(
@@ -225,25 +239,25 @@ defmodule Strata.UI.AIIntegrationTest do
       in_history =
         after_turn2
         |> Map.put(:focus, :ai_panel)
-        |> Map.put(:ai_panel_focus, :input)
+        |> put_in([Access.key(:ai), Access.key(:panel_focus)], :input)
         |> App.handle_key(:up)
 
-      assert in_history.ai_panel_focus == :history
-      assert in_history.ai_selected_msg_idx == 1
+      assert in_history.ai.panel_focus == :history
+      assert in_history.ai.selected_msg_idx == 1
 
       picked_turn1 =
         in_history
         |> App.handle_key(:up)
         |> App.handle_key(:enter)
 
-      assert picked_turn1.ai_selected_msg_idx == 0
+      assert picked_turn1.ai.selected_msg_idx == 0
       reverted_tab = Enum.find(picked_turn1.tabs, &(&1.id == tab_id))
       assert reverted_tab.content == "SELECT * FROM users;"
       assert reverted_tab.ai_applied_msg_id == "m1"
 
       # Toggle close via Ctrl+O when already focused in :ai_panel
       closed = App.handle_key(picked_turn1, {:ctrl, "o"})
-      assert closed.ai_panel_open == false
+      assert closed.ai.panel_open == false
       assert closed.focus == :editor
 
       # Ctrl+L resets conversation (clears ai_messages, ai_session_id & ai_session_provider)
@@ -273,7 +287,7 @@ defmodule Strata.UI.AIIntegrationTest do
       }
 
       hist =
-        AIChatPanel.history_data(%{picked_turn1 | ai_panel_focus: :history}, long_tab, %{
+        AIChatPanel.history_data(put_in(picked_turn1.ai.panel_focus, :history), long_tab, %{
           x: 0,
           y: 0,
           width: 34,
@@ -290,7 +304,11 @@ defmodule Strata.UI.AIIntegrationTest do
 
     test "collapses long pasted lists into an inline pill and expands on submit" do
       app =
-        App.new(window_size: {120, 40}, ai_panel_open: true, focus: :ai_panel)
+        App.new(
+          window_size: {120, 40},
+          ai: %Strata.UI.State.AIState{panel_open: true},
+          focus: :ai_panel
+        )
         |> App.handle_key("f")
         |> App.handle_key("i")
         |> App.handle_key("n")
@@ -300,25 +318,25 @@ defmodule Strata.UI.AIIntegrationTest do
       big_list = Enum.map_join(1..20, "\n", &"id_#{&1}")
 
       {:noreply, pasted} = App.handle_event(%ExRatatui.Event.Paste{content: big_list}, app)
-      assert pasted.ai_input_text == "find [Pasted #1 +19 lines]"
-      assert Map.get(pasted.ai_pastes, "[Pasted #1 +19 lines]") == big_list
+      assert pasted.ai.input_text == "find [Pasted #1 +19 lines]"
+      assert Map.get(pasted.ai.pastes, "[Pasted #1 +19 lines]") == big_list
 
       # Cursor jumps atomically left over the pill and Backspace deletes the entire pill
       jumped_left = App.handle_key(pasted, :left)
-      assert jumped_left.ai_input_cursor == String.length("find ")
+      assert jumped_left.ai.input_cursor == String.length("find ")
 
       deleted = App.handle_key(pasted, :backspace)
-      assert deleted.ai_input_text == "find "
-      assert deleted.ai_pastes == %{}
+      assert deleted.ai.input_text == "find "
+      assert deleted.ai.pastes == %{}
 
       # Expanding restores the full pasted list before sending to AI CLI
-      expanded = AIChatPanel.expand_pastes(pasted.ai_input_text, pasted.ai_pastes)
+      expanded = AIChatPanel.expand_pastes(pasted.ai.input_text, pasted.ai.pastes)
       assert expanded == "find " <> big_list
 
       # Short paste inserts inline without collapsing
       short_pasted = App.paste_text(app, "users")
-      assert short_pasted.ai_input_text == "find users"
-      assert short_pasted.ai_pastes == %{}
+      assert short_pasted.ai.input_text == "find users"
+      assert short_pasted.ai.pastes == %{}
     end
 
     test "archives closed non-empty SQL tabs and opens SQLTabPickerModal on Ctrl+T to reopen or create new" do
@@ -410,7 +428,7 @@ defmodule Strata.UI.AIIntegrationTest do
       assert active.ai_session_id == "sess_inv"
       assert active.ai_applied_msg_id == "m_saved"
       assert active.ai_messages == [ai_turn]
-      assert reopened.ai_panel_open == true
+      assert reopened.ai.panel_open == true
 
       # Ctrl+D inside picker deletes a closed tab entry
       closed_again = App.close_tab(reopened, reopened.active_tab_id)
@@ -442,7 +460,12 @@ defmodule Strata.UI.AIIntegrationTest do
         Strata.ConfigStore.delete_profile(prof_b.id)
       end)
 
-      app = App.new(window_size: {120, 40}, selected_tree_node_id: prof_a.id)
+      app =
+        App.new(
+          window_size: {120, 40},
+          sidebar: %Strata.UI.State.SidebarState{selected_id: prof_a.id}
+        )
+
       # Close a non-empty SQL tab while DB A is selected
       app_a = App.open_tab(app, name: "A Query", content: "SELECT * FROM a_users;")
       tab_a_id = app_a.active_tab_id
@@ -451,7 +474,7 @@ defmodule Strata.UI.AIIntegrationTest do
       assert pid_a == prof_a.id
 
       # Switching to DB B and pressing Ctrl+T opens a blank tab immediately (no DB A queries shown)
-      on_db_b = %{closed_a | selected_tree_node_id: prof_b.id}
+      on_db_b = put_in(closed_a.sidebar.selected_id, prof_b.id)
       new_on_b = App.handle_key(on_db_b, {:ctrl, "t"})
       assert new_on_b.modals == []
       assert Enum.find(new_on_b.tabs, &(&1.id == new_on_b.active_tab_id)).profile_id == prof_b.id
@@ -469,7 +492,7 @@ defmodule Strata.UI.AIIntegrationTest do
       assert length(closed_both.closed_tabs) == 2
 
       # Picker on DB B only shows DB B's closed query
-      picker_b = App.handle_key(%{closed_both | selected_tree_node_id: prof_b.id}, {:ctrl, "t"})
+      picker_b = App.handle_key(put_in(closed_both.sidebar.selected_id, prof_b.id), {:ctrl, "t"})
       assert [%SQLTabPickerModal{} = modal_b] = picker_b.modals
       items_b = SQLTabPickerModal.visible_items(modal_b)
       assert length(items_b) == 2
@@ -477,7 +500,7 @@ defmodule Strata.UI.AIIntegrationTest do
       refute Enum.any?(items_b, &(&1.label =~ "a_users"))
 
       # Picker on DB A only shows DB A's closed query
-      picker_a = App.handle_key(%{closed_both | selected_tree_node_id: prof_a.id}, {:ctrl, "t"})
+      picker_a = App.handle_key(put_in(closed_both.sidebar.selected_id, prof_a.id), {:ctrl, "t"})
       assert [%SQLTabPickerModal{} = modal_a] = picker_a.modals
       items_a = SQLTabPickerModal.visible_items(modal_a)
       assert length(items_a) == 2
@@ -493,7 +516,12 @@ defmodule Strata.UI.AIIntegrationTest do
     test "handles Vietnamese NFC, NFD combining marks, Telex backspace, and multi-grapheme IME input in Ask AI" do
       alias ExRatatui.Event.Key
 
-      app = App.new(window_size: {120, 40}, ai_panel_open: true, focus: :ai_panel)
+      app =
+        App.new(
+          window_size: {120, 40},
+          ai: %Strata.UI.State.AIState{panel_open: true},
+          focus: :ai_panel
+        )
 
       # 1. Telex-style backspace + precomposed UTF-8: t -> o -> backspace -> ô -> i
       {:noreply, t1} = App.handle_event(%Key{code: "t", kind: "press"}, app)
@@ -502,23 +530,23 @@ defmodule Strata.UI.AIIntegrationTest do
       {:noreply, t4} = App.handle_event(%Key{code: "ô", kind: "press"}, t3)
       {:noreply, t5} = App.handle_event(%Key{code: "i", kind: "press"}, t4)
 
-      assert t5.ai_input_text == "tôi"
-      assert t5.ai_input_cursor == 3
+      assert t5.ai.input_text == "tôi"
+      assert t5.ai.input_cursor == 3
 
       # 2. NFD combining mark inserted in the middle normalizes to NFC and keeps exact cursor position
-      mid = %{app | ai_input_text: "ab", ai_input_cursor: 1}
+      mid = %{app | ai: %{app.ai | input_text: "ab", input_cursor: 1}}
       {:noreply, m1} = App.handle_event(%Key{code: "\u0301", kind: "press"}, mid)
-      assert m1.ai_input_text == "áb"
-      assert m1.ai_input_cursor == 1
+      assert m1.ai.input_text == "áb"
+      assert m1.ai.input_cursor == 1
 
       {:noreply, m2} = App.handle_event(%Key{code: "x", kind: "press"}, m1)
-      assert m2.ai_input_text == "áxb"
-      assert m2.ai_input_cursor == 2
+      assert m2.ai.input_text == "áxb"
+      assert m2.ai.input_cursor == 2
 
       # 3. Multi-grapheme committed IME text event is accepted cleanly
       {:noreply, ime} = App.handle_event(%Key{code: "tiếng Việt", kind: "press"}, app)
-      assert ime.ai_input_text == "tiếng Việt"
-      assert ime.ai_input_cursor == 10
+      assert ime.ai.input_text == "tiếng Việt"
+      assert ime.ai.input_cursor == 10
     end
 
     test "mouse wheel scroll and PageUp/PageDown re-render and scroll AI chat conversation" do
@@ -553,7 +581,7 @@ defmodule Strata.UI.AIIntegrationTest do
           tabs: [tab],
           active_tab_id: "tab_1",
           active_view: :query_view,
-          ai_panel_open: true,
+          ai: %Strata.UI.State.AIState{panel_open: true},
           focus: :ai_panel
         )
 
@@ -563,9 +591,9 @@ defmodule Strata.UI.AIIntegrationTest do
       data = AIChatPanel.history_data(app, tab, hist_area)
       assert data.max_scroll > 0
 
-      at_bottom = %{app | ai_history_scroll: data.max_scroll}
+      at_bottom = put_in(app.ai.history_scroll, data.max_scroll)
 
-      # Mouse scroll_up inside AI panel must trigger render?: true and decrease ai_history_scroll
+      # Mouse scroll_up inside AI panel must trigger render?: true and decrease ai.history_scroll
       {:noreply, scrolled_up, opts_up} =
         App.handle_event(
           %Mouse{kind: "scroll_up", x: ai_area.x + 2, y: ai_area.y + 2},
@@ -573,14 +601,14 @@ defmodule Strata.UI.AIIntegrationTest do
         )
 
       assert Keyword.get(opts_up, :render?) == true
-      assert scrolled_up.ai_history_scroll < at_bottom.ai_history_scroll
+      assert scrolled_up.ai.history_scroll < at_bottom.ai.history_scroll
 
       # PageUp / PageDown also scroll history from :input focus
       {:noreply, paged_up} = App.handle_event(%Key{code: "page_up", kind: "press"}, at_bottom)
-      assert paged_up.ai_history_scroll < at_bottom.ai_history_scroll
+      assert paged_up.ai.history_scroll < at_bottom.ai.history_scroll
 
       {:noreply, paged_down} = App.handle_event(%Key{code: "page_down", kind: "press"}, paged_up)
-      assert paged_down.ai_history_scroll > paged_up.ai_history_scroll
+      assert paged_down.ai.history_scroll > paged_up.ai.history_scroll
     end
 
     test "ignores stale AI session_id when switching agents (e.g. agy -> claude)" do
@@ -590,10 +618,14 @@ defmodule Strata.UI.AIIntegrationTest do
       # 1. Agy turn stores agy session_id and ai_session_provider == :agy
       req_agy = make_ref()
 
-      pending_agy = %{
-        app
-        | ai_request: %{id: req_agy, pid: self(), tab_id: tab_id, msg_id: "m1", provider: :agy}
-      }
+      pending_agy =
+        put_in(app.ai.request, %{
+          id: req_agy,
+          pid: self(),
+          tab_id: tab_id,
+          msg_id: "m1",
+          provider: :agy
+        })
 
       {:noreply, after_agy} =
         App.handle_info(
@@ -622,16 +654,14 @@ defmodule Strata.UI.AIIntegrationTest do
       # 2. Switching to :claude with session_id: nil clears old :agy session instead of keeping it
       req_claude_nil = make_ref()
 
-      pending_claude_nil = %{
-        after_agy
-        | ai_request: %{
-            id: req_claude_nil,
-            pid: self(),
-            tab_id: tab_id,
-            msg_id: "m2",
-            provider: :claude
-          }
-      }
+      pending_claude_nil =
+        put_in(after_agy.ai.request, %{
+          id: req_claude_nil,
+          pid: self(),
+          tab_id: tab_id,
+          msg_id: "m2",
+          provider: :claude
+        })
 
       {:noreply, after_claude_nil} =
         App.handle_info(
@@ -654,16 +684,14 @@ defmodule Strata.UI.AIIntegrationTest do
       # 3. Claude turn returning new session_id binds :claude session cleanly
       req_claude = make_ref()
 
-      pending_claude = %{
-        after_claude_nil
-        | ai_request: %{
-            id: req_claude,
-            pid: self(),
-            tab_id: tab_id,
-            msg_id: "m3",
-            provider: :claude
-          }
-      }
+      pending_claude =
+        put_in(after_claude_nil.ai.request, %{
+          id: req_claude,
+          pid: self(),
+          tab_id: tab_id,
+          msg_id: "m3",
+          provider: :claude
+        })
 
       {:noreply, after_claude} =
         App.handle_info(

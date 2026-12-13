@@ -1,0 +1,230 @@
+defmodule Strata.UI.Handlers.GridEditing do
+  @moduledoc """
+  Inline cell editing, staged change transaction commits, and CSV/JSON/SQL export
+  handlers for `Strata.UI.Handlers.Grid`.
+  """
+
+  alias Strata.Core.SafeMode
+  alias Strata.UI.Components.{ConfirmModal, DataGrid, ExportModal, Sidebar}
+  alias Strata.UI.{Renderer, StateHelpers}
+
+  @doc "Starts inline editing of the currently selected cell."
+  def start_inline_edit(%{datagrid_state: %DataGrid{columns: cols} = grid} = app)
+      when cols != [] do
+    {r, c} = grid.selected_cell
+    total_rows = DataGrid.effective_row_count(grid)
+
+    if r >= 0 and r < total_rows and c >= 0 and c < length(cols) do
+      row = DataGrid.effective_row_at(grid, r) || []
+      raw_val = Enum.at(row, c, nil)
+
+      initial_text =
+        cond do
+          is_nil(raw_val) -> ""
+          is_binary(raw_val) -> String.replace(raw_val, ~r/[\r\n]+/, " ")
+          true -> Strata.Formatter.sanitize_cell(raw_val)
+        end
+
+      ref = ExRatatui.text_input_new()
+      ExRatatui.text_input_set_value(ref, initial_text)
+      col_name = Enum.at(cols, c, "Cell")
+
+      app
+      |> StateHelpers.put_active_grid(%{grid | mode: :selecting, editing_cell: {r, c}})
+      |> Map.merge(%{
+        inline_input_ref: ref,
+        status_message:
+          "Editing #{col_name} (row #{r + 1}) · enter stage · ctrl+n NULL · esc cancel"
+      })
+    else
+      app
+    end
+  end
+
+  def start_inline_edit(app), do: app
+
+  @doc "Handles keystrokes while inline cell editing (`grid.editing_cell`) is active."
+  def handle_inline_edit_key(
+        %{datagrid_state: %DataGrid{editing_cell: {r, c}} = grid} = app,
+        key,
+        paste_fn
+      ) do
+    case key do
+      :esc ->
+        app
+        |> StateHelpers.put_active_grid(%{grid | editing_cell: nil})
+        |> Map.merge(%{inline_input_ref: nil, status_message: "Cancelled cell edit"})
+
+      {:ctrl, "n"} ->
+        updated_grid = DataGrid.stage_cell_edit(grid, r, c, nil)
+
+        app
+        |> StateHelpers.put_active_grid(updated_grid)
+        |> Map.merge(%{
+          inline_input_ref: nil,
+          status_message:
+            "Staged NULL (#{DataGrid.dirty_count(updated_grid)} pending · ctrl+s commit)"
+        })
+
+      {:ctrl, "v"} ->
+        case Strata.Clipboard.paste() do
+          {:ok, ""} -> app
+          {:ok, text} -> paste_fn.(app, text)
+          {:error, _} -> %{app | status_message: "📋 Paste failed (no OS clipboard tool)"}
+        end
+
+      :enter ->
+        raw_input =
+          if app.inline_input_ref do
+            ExRatatui.text_input_get_value(app.inline_input_ref)
+          else
+            ""
+          end
+
+        orig_val = (DataGrid.base_row_at(grid, r) || []) |> Enum.at(c, nil)
+        coerced = Strata.QueryBuilder.coerce_value(raw_input, orig_val)
+        updated_grid = DataGrid.stage_cell_edit(grid, r, c, coerced)
+
+        app
+        |> StateHelpers.put_active_grid(updated_grid)
+        |> Map.merge(%{
+          inline_input_ref: nil,
+          status_message:
+            "Staged change (#{DataGrid.dirty_count(updated_grid)} pending · ctrl+s commit · ctrl+z revert)"
+        })
+
+      other_key ->
+        if app.inline_input_ref do
+          if nif_key = StateHelpers.map_key_to_text_input(other_key) do
+            ExRatatui.text_input_handle_key(app.inline_input_ref, nif_key)
+          end
+        end
+
+        app
+    end
+  end
+
+  def handle_inline_edit_key(app, _key, _paste_fn), do: app
+
+  @doc "Compiles and asynchronously commits all staged edits/inserts/deletes in a transaction."
+  def commit_staged_changes(app, opts \\ [])
+
+  def commit_staged_changes(%{datagrid_state: %DataGrid{} = grid} = app, opts) do
+    dirty = DataGrid.dirty_count(grid)
+    tab = StateHelpers.active_tab(app)
+    profile = StateHelpers.resolve_tab_profile(app, tab)
+    schema = (tab && Map.get(tab, :schema)) || app.selected_schema
+    tbl = app.selected_table
+    skip_safe_mode? = Keyword.get(opts, :skip_safe_mode, false)
+
+    cond do
+      dirty == 0 ->
+        %{app | status_message: "No pending changes to commit"}
+
+      is_nil(profile) or not is_binary(tbl) or tbl == "" ->
+        %{app | status_message: "❌ Cannot commit: no active database table selected"}
+
+      true ->
+        case SafeMode.check_mutation(profile, confirmed: skip_safe_mode?) do
+          {:error, {:safe_mode_blocked, msg}} ->
+            %{app | status_message: "🔒 #{msg}"}
+
+          {:confirm, reason} ->
+            modal =
+              ConfirmModal.new(
+                kind: :confirm_safe_commit,
+                tab_id: app.active_tab_id,
+                tab_name: tbl,
+                dirty_count: dirty,
+                payload: %{reason: reason},
+                focused_field: :cancel_button
+              )
+
+            StateHelpers.push_modal(app, modal)
+
+          :ok ->
+            do_commit_staged_changes(app, grid, profile, schema, tbl)
+        end
+    end
+  end
+
+  def commit_staged_changes(app, _opts), do: app
+
+  defp do_commit_staged_changes(app, grid, profile, schema, tbl) do
+    qualified = Sidebar.qualify_table(profile.driver, tbl, schema)
+
+    pks =
+      if grid.primary_keys != [] do
+        grid.primary_keys
+      else
+        case Strata.DataStore.get_schema_cache(profile.id, schema, tbl) do
+          {:ok, %{primary_keys: cached}} -> cached
+          _ -> []
+        end
+      end
+
+    case Strata.QueryBuilder.build_batch(
+           profile.driver,
+           qualified,
+           grid.columns,
+           DataGrid.base_rows(grid),
+           pending_edits: grid.pending_edits,
+           pending_inserts: grid.pending_inserts,
+           pending_deletes: grid.pending_deletes,
+           primary_keys: pks
+         ) do
+      {:ok, statements} ->
+        req_id = System.unique_integer([:positive])
+        caller = self()
+
+        Strata.TaskRunner.start(fn ->
+          res = Strata.ConnectionWorker.execute_transaction_for_profile(profile, statements)
+          send(caller, {:commit_finished, req_id, profile.id, schema, tbl, res})
+        end)
+
+        %{
+          app
+          | status_message: "⏳ Committing #{length(statements)} statement(s) to '#{tbl}'..."
+        }
+
+      {:error, reason} ->
+        %{
+          app
+          | status_message: "❌ Cannot build commit SQL: #{Strata.Formatter.format_error(reason)}"
+        }
+    end
+  end
+
+  @doc "Exports current grid rows to CSV/JSON/SQL."
+  def export_grid_data(app, modal, format, file_path, scope) do
+    grid = app.datagrid_state || DataGrid.new()
+
+    rows =
+      case scope do
+        :visible ->
+          layout = Renderer.layout(app.window_size, app.active_view)
+          %{grid_area: grid_area} = Renderer.datagrid_areas(layout.datagrid, app)
+          vh = max(1, grid_area.height - 3)
+          DataGrid.visible_rows(grid, vh)
+
+        _ ->
+          DataGrid.effective_rows(grid)
+      end
+
+    formatted =
+      ExportModal.format_export(modal, grid.columns, rows,
+        table_name: app.selected_table || "export_table"
+      )
+
+    case File.write(file_path, formatted) do
+      :ok ->
+        %{
+          app
+          | status_message: "📤 Exported #{length(rows)} rows (#{format}) to #{file_path}"
+        }
+
+      {:error, reason} ->
+        %{app | status_message: "❌ Export failed: #{Strata.Formatter.format_error(reason)}"}
+    end
+  end
+end

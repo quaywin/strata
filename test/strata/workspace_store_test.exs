@@ -164,7 +164,7 @@ defmodule Strata.WorkspaceStoreTest do
       app = App.new()
       {:noreply, bootstrapped} = App.handle_info(:bootstrap, app)
       assert bootstrapped.active_tab_id == "tab_99"
-      assert bootstrapped.ai_panel_open == true
+      assert bootstrapped.ai.panel_open == true
 
       assert [%{id: "tab_99", name: "Saved Query", content: "SELECT 42;"} = restored_tab] =
                bootstrapped.tabs

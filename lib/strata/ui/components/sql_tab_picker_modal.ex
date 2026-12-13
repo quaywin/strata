@@ -5,6 +5,8 @@ defmodule Strata.UI.Components.SQLTabPickerModal do
   closed query tab (showing closed timestamp, tab name, AI chat count, and SQL preview).
   """
 
+  @behaviour Strata.UI.Modal
+
   defstruct closed_tabs: [],
             filter: "",
             selected_index: 0
@@ -145,6 +147,29 @@ defmodule Strata.UI.Components.SQLTabPickerModal do
       _ ->
         modal
     end
+  end
+
+  @impl Strata.UI.Modal
+  def modal_dims(%__MODULE__{} = modal, _window_size) do
+    item_cnt = length(visible_items(modal))
+    {80, max(10, min(22, item_cnt + 4))}
+  end
+
+  @impl Strata.UI.Modal
+  def list_spec(%__MODULE__{filter: filter, selected_index: sel_idx} = modal) do
+    items = visible_items(modal)
+
+    filter_part =
+      if String.trim(filter || "") != "",
+        do: " [Filter: #{filter}]",
+        else: ""
+
+    %{
+      title: " ✨ SQL Tabs#{filter_part} (↑/↓ · enter open · ctrl+d remove · type search · esc) ",
+      items: items,
+      labels: Enum.map(items, & &1.label),
+      selected_index: sel_idx
+    }
   end
 
   defp format_closed_item_label(tab) do

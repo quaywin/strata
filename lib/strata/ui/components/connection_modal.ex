@@ -6,7 +6,7 @@ defmodule Strata.UI.Components.ConnectionModal do
   """
 
   alias Strata.ConnectionProfile
-  alias Strata.Core.SafeMode
+  alias Strata.Core.{ConnectionEnv, SafeMode}
   alias Strata.UI.Components.ConnectionURI
 
   @drivers [:postgres, :mysql, :sqlite]
@@ -22,6 +22,7 @@ defmodule Strata.UI.Components.ConnectionModal do
     :ssl,
     :auto_connect,
     :safety_mode,
+    :environment,
     :ssh_profile_id
   ]
   @manual_ssh_fields [
@@ -64,6 +65,9 @@ defmodule Strata.UI.Components.ConnectionModal do
     ssl: false,
     auto_connect: false,
     safety_mode: :unrestricted,
+    environment: :none,
+    reveal_password?: false,
+    cursor_pos: nil,
     ssh_mode: :none,
     ssh_profile_id: nil,
     ssh_host: "",
@@ -88,6 +92,9 @@ defmodule Strata.UI.Components.ConnectionModal do
           ssl: boolean(),
           auto_connect: boolean(),
           safety_mode: SafeMode.mode(),
+          environment: ConnectionEnv.env(),
+          reveal_password?: boolean(),
+          cursor_pos: non_neg_integer() | nil,
           ssh_mode: :none | :profile | :manual,
           ssh_profile_id: String.t() | nil,
           ssh_host: String.t(),
@@ -143,6 +150,7 @@ defmodule Strata.UI.Components.ConnectionModal do
           ssl: Map.get(profile.options || %{}, :ssl, false),
           auto_connect: Map.get(profile, :auto_connect, false) == true,
           safety_mode: SafeMode.mode(profile),
+          environment: ConnectionEnv.get(profile),
           ssh_mode: ssh_mode,
           ssh_profile_id: ssh_id,
           ssh_host: ssh_host,
@@ -240,7 +248,11 @@ defmodule Strata.UI.Components.ConnectionModal do
       ssh_profile_id: ssh_profile_id,
       ssh: ssh,
       auto_connect: modal.auto_connect == true,
-      options: %{ssl: modal.ssl, safety_mode: SafeMode.normalize_mode(modal.safety_mode)}
+      options: %{
+        ssl: modal.ssl,
+        safety_mode: SafeMode.normalize_mode(modal.safety_mode),
+        environment: ConnectionEnv.normalize(modal.environment)
+      }
     }
   end
 
@@ -248,7 +260,7 @@ defmodule Strata.UI.Components.ConnectionModal do
   Returns the visible ordered field keys for the given driver or `ConnectionModal` struct.
   """
   def visible_fields(%__MODULE__{driver: :sqlite}),
-    do: [:name, :driver, :database, :auto_connect, :safety_mode] ++ @button_fields
+    do: [:name, :driver, :database, :auto_connect, :safety_mode, :environment] ++ @button_fields
 
   def visible_fields(%__MODULE__{ssh_mode: :manual}),
     do: @base_fields ++ @manual_ssh_fields ++ @button_fields
@@ -257,7 +269,7 @@ defmodule Strata.UI.Components.ConnectionModal do
     do: @base_fields ++ @button_fields
 
   def visible_fields(:sqlite),
-    do: [:name, :driver, :database, :auto_connect, :safety_mode] ++ @button_fields
+    do: [:name, :driver, :database, :auto_connect, :safety_mode, :environment] ++ @button_fields
 
   def visible_fields(_driver),
     do: @base_fields ++ @button_fields
@@ -279,12 +291,12 @@ defmodule Strata.UI.Components.ConnectionModal do
   """
   def handle_key(%__MODULE__{} = modal, :tab) do
     next_field = get_next_field(modal, modal.focused_field, 1)
-    %{modal | focused_field: next_field}
+    %{modal | focused_field: next_field, cursor_pos: nil}
   end
 
   def handle_key(%__MODULE__{} = modal, :shift_tab) do
     prev_field = get_next_field(modal, modal.focused_field, -1)
-    %{modal | focused_field: prev_field}
+    %{modal | focused_field: prev_field, cursor_pos: nil}
   end
 
   def handle_key(%__MODULE__{} = modal, :down) do
@@ -327,6 +339,17 @@ defmodule Strata.UI.Components.ConnectionModal do
     %{modal | safety_mode: next}
   end
 
+  # Environment tag cycling: None -> Local -> Dev -> Staging -> Prod
+  def handle_key(%__MODULE__{focused_field: :environment} = modal, key)
+      when key in [:right, :left, :space, " ", :enter] do
+    envs = ConnectionEnv.all()
+    current = ConnectionEnv.normalize(modal.environment)
+    idx = Enum.find_index(envs, &(&1 == current)) || 0
+    delta = if key == :left, do: -1, else: 1
+    next = Enum.at(envs, rem(idx + delta + length(envs), length(envs)))
+    apply_environment(modal, next)
+  end
+
   # SSH tunnel cycling: (None) -> Manual -> ~/.ssh/config profiles
   def handle_key(%__MODULE__{focused_field: :ssh_profile_id} = modal, key)
       when key in [:right, :left, :space, " ", :enter] do
@@ -339,15 +362,122 @@ defmodule Strata.UI.Components.ConnectionModal do
     apply_ssh_selection(modal, next)
   end
 
-  # Global save shortcut inside modal
+  # Global shortcuts inside modal
   def handle_key(%__MODULE__{} = modal, {:ctrl, "s"}) do
     {:save, modal}
+  end
+
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "r"}) do
+    revealed? = not modal.reveal_password?
+
+    msg =
+      if revealed?,
+        do: "👁 Passwords visible — press ctrl+r to hide",
+        else: "🙈 Passwords masked"
+
+    %{modal | reveal_password?: revealed?, status_message: msg}
+  end
+
+  def handle_key(%__MODULE__{} = modal, {:ctrl, "y"}) do
+    profile = to_profile(modal)
+    driver = Strata.Adapter.normalize_driver(profile.driver)
+    has_pass? = driver != :sqlite and to_string(profile.password || "") != ""
+    uri = ConnectionURI.format_uri(profile, include_password?: modal.reveal_password?)
+
+    case Strata.Clipboard.copy(uri) do
+      :ok ->
+        msg =
+          cond do
+            driver == :sqlite -> "📋 Copied DB path: #{uri}"
+            not has_pass? -> "📋 Copied URI: #{uri}"
+            modal.reveal_password? -> "📋 Copied URI (with password): #{uri}"
+            true -> "📋 Copied URI (masked): #{uri}"
+          end
+
+        %{modal | status: :ok, status_message: msg}
+
+      {:error, _} ->
+        %{modal | status: :error, status_message: "📋 Copy failed (no OS clipboard tool)"}
+    end
   end
 
   # Pressing enter in text input fields advances to the next field safely
   def handle_key(%__MODULE__{focused_field: field} = modal, :enter)
       when field in @text_fields do
     handle_key(modal, :tab)
+  end
+
+  # Cursor navigation & editing inside text fields
+  def handle_key(%__MODULE__{focused_field: field} = modal, :left)
+      when field in @text_fields do
+    pos = resolved_cursor(modal, field)
+    %{modal | cursor_pos: max(0, pos - 1)}
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, :right)
+      when field in @text_fields do
+    text = field_text(modal, field)
+    len = String.length(text)
+    pos = resolved_cursor(modal, field)
+    %{modal | cursor_pos: min(len, pos + 1)}
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, key)
+      when field in @text_fields and key in [:home, {:ctrl, "a"}] do
+    %{modal | cursor_pos: 0}
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, key)
+      when field in @text_fields and key in [:end, {:ctrl, "e"}] do
+    len = String.length(field_text(modal, field))
+    %{modal | cursor_pos: len}
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, {:ctrl, "u"})
+      when field in @text_fields do
+    modal
+    |> put_field_text(field, "")
+    |> Map.put(:cursor_pos, 0)
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, {:ctrl, "k"})
+      when field in @text_fields do
+    text = field_text(modal, field)
+    pos = resolved_cursor(modal, field)
+    new_text = String.slice(text, 0, pos)
+
+    modal
+    |> put_field_text(field, new_text)
+    |> Map.put(:cursor_pos, min(pos, String.length(new_text)))
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, {:ctrl, "w"})
+      when field in @text_fields do
+    text = field_text(modal, field)
+    pos = resolved_cursor(modal, field)
+    {before, after_str} = split_at_grapheme(text, pos)
+    trimmed_before = delete_prev_word(before)
+    new_text = trimmed_before <> after_str
+    new_pos = String.length(trimmed_before)
+
+    modal
+    |> put_field_text(field, new_text)
+    |> Map.put(:cursor_pos, new_pos)
+  end
+
+  def handle_key(%__MODULE__{focused_field: field} = modal, :delete)
+      when field in @text_fields do
+    text = field_text(modal, field)
+    pos = resolved_cursor(modal, field)
+    len = String.length(text)
+
+    if pos >= len do
+      modal
+    else
+      {before, after_str} = split_at_grapheme(text, pos)
+      new_text = before <> String.slice(after_str, 1, len)
+      put_field_text(modal, field, new_text)
+    end
   end
 
   def handle_key(%__MODULE__{focused_field: field} = modal, :right)
@@ -379,46 +509,97 @@ defmodule Strata.UI.Components.ConnectionModal do
   # Backspace handling (text fields only, never :ssh_profile_id)
   def handle_key(%__MODULE__{focused_field: field} = modal, :backspace)
       when field in @text_fields do
-    val = Map.get(modal, field)
-    val_str = if is_integer(val), do: Integer.to_string(val), else: to_string(val || "")
-    new_val_str = String.slice(val_str, 0, max(0, String.length(val_str) - 1))
+    text = field_text(modal, field)
+    pos = resolved_cursor(modal, field)
 
-    new_val =
-      if field in [:port, :ssh_port] do
-        case Integer.parse(new_val_str) do
-          {i, ""} -> i
-          _ -> 0
-        end
-      else
-        new_val_str
-      end
+    if pos <= 0 do
+      modal
+    else
+      {before, after_str} = split_at_grapheme(text, pos)
+      new_before = String.slice(before, 0, max(0, String.length(before) - 1))
+      new_text = new_before <> after_str
 
-    Map.put(modal, field, new_val)
+      modal
+      |> put_field_text(field, new_text)
+      |> Map.put(:cursor_pos, String.length(new_before))
+    end
   end
 
   # Text entry / URI paste handling (text fields only)
   def handle_key(%__MODULE__{focused_field: field} = modal, key)
       when is_binary(key) and field in @text_fields do
     if field in [:name, :host, :database] and String.length(key) > 1 and parse_uri(key) != :error do
-      apply_uri(modal, key)
+      apply_uri(modal, key) |> Map.put(:cursor_pos, nil)
     else
-      val = Map.get(modal, field)
+      text = field_text(modal, field)
+      pos = resolved_cursor(modal, field)
+      {before, after_str} = split_at_grapheme(text, pos)
+      new_text = before <> key <> after_str
 
-      if field in [:port, :ssh_port] do
-        val_str = Integer.to_string(val || 0) <> key
-
-        case Integer.parse(val_str) do
-          {i, ""} -> Map.put(modal, field, i)
-          _ -> modal
-        end
+      if field in [:port, :ssh_port] and not Regex.match?(~r/^\d*$/, new_text) do
+        modal
       else
-        val_str = (val || "") <> key
-        Map.put(modal, field, val_str)
+        modal
+        |> put_field_text(field, new_text)
+        |> Map.put(:cursor_pos, pos + String.length(key))
       end
     end
   end
 
   def handle_key(modal, _key), do: modal
+
+  defp field_text(modal, field) when field in [:port, :ssh_port] do
+    case Map.get(modal, field) do
+      nil -> ""
+      0 -> ""
+      i when is_integer(i) -> Integer.to_string(i)
+      other -> to_string(other)
+    end
+  end
+
+  defp field_text(modal, field), do: to_string(Map.get(modal, field) || "")
+
+  defp put_field_text(modal, field, "") when field in [:port, :ssh_port] do
+    Map.put(modal, field, 0)
+  end
+
+  defp put_field_text(modal, field, str) when field in [:port, :ssh_port] do
+    case Integer.parse(str) do
+      {i, ""} -> Map.put(modal, field, i)
+      _ -> modal
+    end
+  end
+
+  defp put_field_text(modal, field, str), do: Map.put(modal, field, str)
+
+  defp resolved_cursor(modal, field) do
+    len = String.length(field_text(modal, field))
+
+    case Map.get(modal, :cursor_pos) do
+      p when is_integer(p) -> max(0, min(p, len))
+      _ -> len
+    end
+  end
+
+  defp split_at_grapheme(text, pos) do
+    graphemes = String.graphemes(text)
+    {before_list, after_list} = Enum.split(graphemes, max(0, pos))
+    {Enum.join(before_list), Enum.join(after_list)}
+  end
+
+  defp delete_prev_word(""), do: ""
+
+  defp delete_prev_word(before) do
+    # Strip trailing delimiters first only if none of the word chars precede them,
+    # otherwise delete the last word segment (delimited by whitespace or . / : - _)
+    cond do
+      Regex.match?(~r/[^\s.\/:\-_]+[\s.\/:\-_]*$/, before) ->
+        Regex.replace(~r/[^\s.\/:\-_]+[\s.\/:\-_]*$/, before, "")
+
+      true ->
+        Regex.replace(~r/[\s.\/:\-_]+$/, before, "")
+    end
+  end
 
   defp cycle_driver(modal, delta) do
     old_driver = modal.driver
@@ -452,11 +633,30 @@ defmodule Strata.UI.Components.ConnectionModal do
     %{modal | safety_mode: SafeMode.normalize_mode(mode)}
   end
 
+  def apply_dropdown_selection(%__MODULE__{} = modal, :environment, env) do
+    apply_environment(modal, ConnectionEnv.normalize(env))
+  end
+
   def apply_dropdown_selection(%__MODULE__{} = modal, :ssh_profile_id, selection) do
     apply_ssh_selection(modal, selection)
   end
 
   def apply_dropdown_selection(modal, _field, _value), do: modal
+
+  defp apply_environment(modal, :prod) do
+    if SafeMode.normalize_mode(modal.safety_mode) == :unrestricted do
+      %{
+        modal
+        | environment: :prod,
+          safety_mode: :confirm_writes,
+          status_message: "🛡 Prod environment: Safe Mode set to Confirm Writes"
+      }
+    else
+      %{modal | environment: :prod}
+    end
+  end
+
+  defp apply_environment(modal, env), do: %{modal | environment: env}
 
   defp apply_ssh_selection(modal, :none), do: %{modal | ssh_mode: :none, ssh_profile_id: nil}
 
@@ -467,21 +667,35 @@ defmodule Strata.UI.Components.ConnectionModal do
   defp apply_ssh_selection(modal, _other), do: modal
 
   @doc """
-  Executes connection test using supplied or default Strata.ConnectionWorker.test_connection/1.
+  Executes connection test using supplied or default Strata.ConnectionWorker.probe_connection/1.
   Updates `status` and `status_message`.
   """
   def test_connection(%__MODULE__{} = modal, test_fn \\ nil) do
-    test_fn = test_fn || (&Strata.ConnectionWorker.test_connection/1)
+    test_fn = test_fn || (&Strata.ConnectionWorker.probe_connection/1)
     profile = to_profile(modal)
     apply_test_result(modal, test_fn.(profile))
   end
 
   @doc """
-  Applies a connection test result (`:ok`, `{:ok, _}`, or `{:error, reason}`) onto the modal.
+  Applies a connection test result (`:ok`, `{:ok, info}`, or `{:error, reason}`) onto the modal.
   """
   @spec apply_test_result(t(), :ok | {:ok, term()} | {:error, term()}) :: t()
   def apply_test_result(%__MODULE__{} = modal, :ok) do
     %{modal | status: :ok, status_message: "⚡ Connection successful!"}
+  end
+
+  def apply_test_result(%__MODULE__{} = modal, {:ok, %{latency_ms: ms} = info}) do
+    ver = Map.get(info, :server_version)
+    ssh_part = if Map.get(info, :ssh?) == true, do: " via SSH", else: ""
+
+    msg =
+      if is_binary(ver) and ver != "" do
+        "⚡ Connected — #{ver}#{ssh_part} (#{ms}ms)"
+      else
+        "⚡ Connection successful!#{ssh_part} (#{ms}ms)"
+      end
+
+    %{modal | status: :ok, status_message: msg}
   end
 
   def apply_test_result(%__MODULE__{} = modal, {:ok, _}) do

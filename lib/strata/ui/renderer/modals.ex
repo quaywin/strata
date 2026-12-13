@@ -67,8 +67,11 @@ defmodule Strata.UI.Renderer.Modals do
     {content_lines, modal_regions} =
       case Map.get(rendered_info, :fields) do
         fields when is_list(fields) ->
+          inner_width = max(12, modal_area.width - 2)
           {input_fields, button_fields} = Enum.split_with(fields, &(&1.type != :button))
-          input_lines = Enum.map(input_fields, &render_modal_field_line(&1, focused))
+
+          input_lines =
+            Enum.flat_map(input_fields, &render_modal_field_lines(&1, focused, inner_width))
 
           button_lines =
             if button_fields == [] do
@@ -76,7 +79,7 @@ defmodule Strata.UI.Renderer.Modals do
             else
               [
                 Line.new([]),
-                render_modal_button_bar(button_fields, focused, max(12, modal_area.width - 2))
+                render_modal_button_bar(button_fields, focused, inner_width)
               ]
             end
 
@@ -413,7 +416,53 @@ defmodule Strata.UI.Renderer.Modals do
     {Enum.reverse(rev_items), trimmed_cursor}
   end
 
-  defp render_modal_field_line(f, focused) do
+  @doc """
+  Computes `[{field, row_count}]` for form/info modal input fields inside `inner_width` columns,
+  accounting for wrapped `:info` fields (`wrap: true`).
+  """
+  def modal_field_row_map(input_fields, inner_width) when is_list(input_fields) do
+    val_w = max(12, inner_width - 22)
+
+    Enum.map(input_fields, fn f ->
+      rows =
+        if Map.get(f, :type) == :info and Map.get(f, :wrap) == true do
+          val = to_string(Map.get(f, :value) || "")
+          length(wrap_value_chunks(val, val_w))
+        else
+          1
+        end
+
+      {f, rows}
+    end)
+  end
+
+  @doc """
+  Returns the total rendered input row count across all non-button fields for `modal_width`.
+  """
+  def modal_input_row_count(fields, modal_width) when is_list(fields) do
+    inner_width = max(12, modal_width - 2)
+
+    fields
+    |> Enum.reject(&(&1.type == :button))
+    |> modal_field_row_map(inner_width)
+    |> Enum.reduce(0, fn {_f, count}, acc -> acc + count end)
+  end
+
+  defp wrap_value_chunks("", _width), do: [""]
+
+  defp wrap_value_chunks(val, width) when is_binary(val) and width > 0 do
+    graphemes = String.graphemes(val)
+
+    if length(graphemes) <= width do
+      [val]
+    else
+      graphemes
+      |> Enum.chunk_every(width)
+      |> Enum.map(&Enum.join/1)
+    end
+  end
+
+  defp render_modal_field_lines(f, focused, inner_width) do
     focused? = f.key == focused
     prefix = if focused?, do: " ▸ ", else: "   "
     label = String.pad_trailing(to_string(f.label), 17)
@@ -422,28 +471,148 @@ defmodule Strata.UI.Renderer.Modals do
 
     hint_spans =
       case type do
-        :select -> [Span.new(" ▾  enter/←/→", style: %Style{fg: :dark_gray})]
-        :toggle -> [Span.new("  ←/→", style: %Style{fg: :dark_gray})]
-        _ -> []
+        :select ->
+          [Span.new(" ▾  enter/←/→", style: %Style{fg: :dark_gray})]
+
+        :toggle ->
+          [Span.new("  ←/→", style: %Style{fg: :dark_gray})]
+
+        :password ->
+          hint = if Map.get(f, :revealed?) == true, do: "  ctrl+r hide", else: "  ctrl+r show"
+          [Span.new(hint, style: %Style{fg: :dark_gray})]
+
+        _ ->
+          []
       end
 
-    if focused? do
-      Line.new(
-        [
-          Span.new(prefix <> label <> ": ", style: %Style{fg: :yellow, modifiers: [:bold]}),
-          Span.new(val, style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]})
-        ] ++ hint_spans
-      )
-    else
-      placeholder? = String.starts_with?(val, "(") and String.ends_with?(val, ")")
-      val_fg = if placeholder?, do: :dark_gray, else: :white
+    hint_width = Enum.reduce(hint_spans, 0, fn s, acc -> acc + String.length(s.content) end)
 
-      Line.new(
+    if focused? do
+      value_spans = focused_field_value_spans(f, val, type, inner_width, hint_width)
+
+      [
+        Line.new(
+          [
+            Span.new(prefix <> label <> ": ", style: %Style{fg: :yellow, modifiers: [:bold]})
+          ] ++ value_spans ++ hint_spans
+        )
+      ]
+    else
+      placeholder? =
+        Map.get(f, :placeholder?) == true or
+          (type != :info and String.starts_with?(val, "(") and String.ends_with?(val, ")"))
+
+      custom_fg = Map.get(f, :style_fg)
+
+      val_style =
+        cond do
+          is_atom(custom_fg) and custom_fg != nil ->
+            %Style{fg: custom_fg, modifiers: [:bold]}
+
+          placeholder? ->
+            %Style{fg: :dark_gray}
+
+          true ->
+            %Style{fg: :white}
+        end
+
+      if type == :info and Map.get(f, :wrap) == true do
+        val_w = max(12, inner_width - 22)
+        [first | rest] = wrap_value_chunks(val, val_w)
+
+        first_line =
+          Line.new(
+            [
+              Span.new(prefix <> label <> ": ", style: %Style{fg: :cyan}),
+              Span.new(first, style: val_style)
+            ] ++ hint_spans
+          )
+
+        cont_lines =
+          Enum.map(rest, fn chunk ->
+            Line.new([
+              Span.new(String.duplicate(" ", 22)),
+              Span.new(chunk, style: val_style)
+            ])
+          end)
+
+        [first_line | cont_lines]
+      else
         [
-          Span.new(prefix <> label <> ": ", style: %Style{fg: :cyan}),
-          Span.new(val, style: %Style{fg: val_fg})
-        ] ++ hint_spans
-      )
+          Line.new(
+            [
+              Span.new(prefix <> label <> ": ", style: %Style{fg: :cyan}),
+              Span.new(val, style: val_style)
+            ] ++ hint_spans
+          )
+        ]
+      end
+    end
+  end
+
+  defp focused_field_value_spans(f, val, type, inner_width, hint_width) do
+    cursor_pos = Map.get(f, :cursor_pos)
+
+    if is_integer(cursor_pos) and type in [:text, :password] do
+      cursor_style = %Style{fg: :white, bg: :blue, modifiers: [:bold, :underlined]}
+      base_style = %Style{fg: :black, bg: :yellow, modifiers: [:bold]}
+      scroll_ind_style = %Style{fg: :dark_gray, bg: :yellow, modifiers: [:bold]}
+
+      if Map.get(f, :placeholder?) == true do
+        [
+          Span.new(" ", style: cursor_style),
+          Span.new(val, style: %Style{fg: :dark_gray})
+        ]
+      else
+        graphemes = String.graphemes(val)
+        len = length(graphemes)
+        pos = max(0, min(cursor_pos, len))
+        avail_w = max(12, inner_width - 22 - hint_width)
+
+        {start_idx, end_idx} = horizontal_window(len, pos, avail_w)
+        left_clipped? = start_idx > 0
+        right_clipped? = end_idx < len
+
+        {before_str, cursor_ch, after_str} =
+          if pos == len do
+            vis_before =
+              graphemes |> Enum.slice(start_idx, max(0, len - start_idx)) |> Enum.join()
+
+            {vis_before, " ", ""}
+          else
+            vis_before =
+              graphemes |> Enum.slice(start_idx, max(0, pos - start_idx)) |> Enum.join()
+
+            ch = Enum.at(graphemes, pos) || " "
+            vis_after = graphemes |> Enum.slice(pos + 1, max(0, end_idx - pos - 1)) |> Enum.join()
+            {vis_before, ch, vis_after}
+          end
+
+        [
+          if(left_clipped?, do: Span.new("‹", style: scroll_ind_style)),
+          if(before_str != "", do: Span.new(before_str, style: base_style)),
+          Span.new(cursor_ch, style: cursor_style),
+          if(after_str != "", do: Span.new(after_str, style: base_style)),
+          if(right_clipped?, do: Span.new("›", style: scroll_ind_style))
+        ]
+        |> Enum.reject(&is_nil/1)
+      end
+    else
+      [Span.new(val, style: %Style{fg: :black, bg: :yellow, modifiers: [:bold]})]
+    end
+  end
+
+  defp horizontal_window(len, pos, avail_w) do
+    needed = max(len, pos + 1)
+
+    if needed <= avail_w do
+      {0, len}
+    else
+      # Reserve up to 2 cols for ‹ / › markers while keeping cursor visible
+      content_w = max(4, avail_w - 2)
+      start_idx = max(0, min(pos - div(content_w, 2), max(0, needed - content_w)))
+      end_idx = min(len, start_idx + content_w)
+      {start_idx, end_idx}
     end
   end
 

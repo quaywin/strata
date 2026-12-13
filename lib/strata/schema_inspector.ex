@@ -38,6 +38,7 @@ defmodule Strata.SchemaInspector do
       id: profile.id,
       label: connection_label(profile),
       type: :connection,
+      environment: Strata.Core.ConnectionEnv.get(profile),
       expanded?: expanded?,
       children: children
     }
@@ -317,6 +318,7 @@ defmodule Strata.SchemaInspector do
       id: profile.id,
       label: connection_label(profile),
       type: :connection,
+      environment: Strata.Core.ConnectionEnv.get(profile),
       expanded?: expanded?,
       children: [
         %{

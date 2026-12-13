@@ -24,14 +24,31 @@ defmodule Strata.Adapter.Postgres do
 
   @impl true
   def test_connection(%ConnectionProfile{} = profile, host, port) do
+    case probe_connection(profile, host, port) do
+      {:ok, _info} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @impl true
+  def probe_connection(%ConnectionProfile{} = profile, host, port) do
     _ = Application.ensure_all_started(:postgrex)
     opts = profile |> pg_opts(host, port) |> Postgrex.Utils.default_opts()
 
     Strata.Adapter.run_isolated(fn ->
       case Postgrex.Protocol.connect(opts) do
         {:ok, state} ->
+          version =
+            case Postgrex.Parameters.fetch(state.parameters) do
+              {:ok, %{"server_version" => v}} when is_binary(v) and v != "" ->
+                "PostgreSQL #{v}"
+
+              _ ->
+                nil
+            end
+
           _ = Postgrex.Protocol.disconnect(:normal, state)
-          :ok
+          {:ok, %{server_version: version}}
 
         {:error, reason} ->
           {:error, reason}
@@ -47,7 +64,11 @@ defmodule Strata.Adapter.Postgres do
       username: profile.username || "postgres",
       password: profile.password || "",
       database: profile.database || "postgres"
-    ] ++ Map.to_list(profile.options || %{})
+    ] ++
+      (profile.options
+       |> Kernel.||(%{})
+       |> Map.drop([:safety_mode, :environment])
+       |> Map.to_list())
   end
 
   @impl true

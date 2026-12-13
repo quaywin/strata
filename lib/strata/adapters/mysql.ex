@@ -24,19 +24,57 @@ defmodule Strata.Adapter.MySQL do
 
   @impl true
   def test_connection(%ConnectionProfile{} = profile, host, port) do
+    case probe_connection(profile, host, port) do
+      {:ok, _info} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @impl true
+  def probe_connection(%ConnectionProfile{} = profile, host, port) do
     _ = Application.ensure_all_started(:myxql)
     opts = Keyword.put_new(mysql_opts(profile, host, port), :disconnect_on_error_codes, [])
 
     Strata.Adapter.run_isolated(fn ->
       case MyXQL.Connection.connect(opts) do
         {:ok, state} ->
-          _ = MyXQL.Connection.disconnect(:normal, state)
-          :ok
+          {version, final_state} =
+            try do
+              case MyXQL.Connection.handle_execute(
+                     %MyXQL.TextQuery{statement: "SELECT VERSION()"},
+                     [],
+                     [],
+                     state
+                   ) do
+                {:ok, _q, %MyXQL.Result{rows: [[v | _] | _]}, next_state} ->
+                  {format_mysql_version(to_string(v)), next_state}
+
+                _ ->
+                  {nil, state}
+              end
+            rescue
+              _ -> {nil, state}
+            catch
+              _, _ -> {nil, state}
+            end
+
+          _ = MyXQL.Connection.disconnect(:normal, final_state)
+          {:ok, %{server_version: version}}
 
         {:error, reason} ->
           {:error, reason}
       end
     end)
+  end
+
+  defp format_mysql_version(v) do
+    trimmed = String.trim(v)
+
+    cond do
+      trimmed == "" -> nil
+      String.contains?(String.downcase(trimmed), ["mariadb", "mysql"]) -> trimmed
+      true -> "MySQL #{trimmed}"
+    end
   end
 
   defp mysql_opts(%ConnectionProfile{} = profile, host, port) do
@@ -46,7 +84,11 @@ defmodule Strata.Adapter.MySQL do
       username: profile.username || "root",
       password: profile.password || "",
       database: profile.database
-    ] ++ Map.to_list(profile.options || %{})
+    ] ++
+      (profile.options
+       |> Kernel.||(%{})
+       |> Map.drop([:safety_mode, :environment])
+       |> Map.to_list())
   end
 
   @impl true

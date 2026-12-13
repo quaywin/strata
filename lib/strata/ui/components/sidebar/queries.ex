@@ -50,6 +50,7 @@ defmodule Strata.UI.Components.Sidebar.Queries do
       id: profile.id,
       label: Strata.SchemaInspector.connection_label(profile),
       type: :connection,
+      environment: Strata.Core.ConnectionEnv.get(profile),
       expanded?: false,
       children: [
         %{
@@ -71,6 +72,7 @@ defmodule Strata.UI.Components.Sidebar.Queries do
       id: profile.id,
       label: Strata.SchemaInspector.connection_label(profile),
       type: :connection,
+      environment: Strata.Core.ConnectionEnv.get(profile),
       expanded?: Keyword.get(opts, :expanded?, false),
       children: [
         %{

@@ -38,6 +38,8 @@ defmodule Strata.UI.Renderer do
   defdelegate modal_dropdown_data(app, window_size), to: Modals
   defdelegate modal_rendered_info(top, modal_area), to: Modals
   defdelegate modal_button_bar_layout(button_fields, inner_width), to: Modals
+  defdelegate modal_field_row_map(input_fields, inner_width), to: Modals
+  defdelegate modal_input_row_count(fields, modal_width), to: Modals
 
   # --- Main Render Entrypoints ---
 
@@ -118,8 +120,14 @@ defmodule Strata.UI.Renderer do
 
     tab_widgets =
       Enum.flat_map(tb.tabs, fn item ->
+        env = Map.get(item, :environment, :none)
+        env_badge = Map.get(item, :env_badge)
+
         style =
           cond do
+            item.active? and env == :prod ->
+              %Style{fg: :white, bg: :red, modifiers: [:bold]}
+
             item.active? and item.kind == :table ->
               %Style{fg: :black, bg: :cyan, modifiers: [:bold]}
 
@@ -131,9 +139,16 @@ defmodule Strata.UI.Renderer do
           end
 
         close_style =
-          if item.active?,
-            do: %Style{fg: :red, bg: style.bg, modifiers: [:bold]},
-            else: %Style{fg: :light_red, bg: :dark_gray, modifiers: [:bold]}
+          cond do
+            item.active? and env == :prod ->
+              %Style{fg: :yellow, bg: :red, modifiers: [:bold]}
+
+            item.active? ->
+              %Style{fg: :red, bg: style.bg, modifiers: [:bold]}
+
+            true ->
+              %Style{fg: :light_red, bg: :dark_gray, modifiers: [:bold]}
+          end
 
         label_len = String.length(item.label)
         close_chars = min(4, label_len)
@@ -145,11 +160,35 @@ defmodule Strata.UI.Renderer do
 
         close_part = String.slice(item.label, label_len - close_chars, close_chars)
 
-        line =
-          Line.new([
-            Span.new(main_part, style: style),
-            Span.new(close_part, style: close_style)
-          ])
+        main_spans =
+          if is_binary(env_badge) and String.starts_with?(main_part, " " <> env_badge) and
+               not (item.active? and env == :prod) do
+            badge_len = String.length(env_badge)
+
+            rest_part =
+              String.slice(main_part, 1 + badge_len, String.length(main_part) - 1 - badge_len)
+
+            env_color = Strata.Core.ConnectionEnv.color(env) || style.fg
+
+            if item.active? do
+              badge_style = %Style{fg: env_color, bg: :black, modifiers: [:bold]}
+
+              [
+                Span.new(" ", style: style),
+                Span.new(env_badge, style: badge_style),
+                Span.new(rest_part, style: style)
+              ]
+            else
+              [
+                Span.new(" " <> env_badge, style: %{style | fg: env_color, modifiers: [:bold]}),
+                Span.new(rest_part, style: style)
+              ]
+            end
+          else
+            [Span.new(main_part, style: style)]
+          end
+
+        line = Line.new(main_spans ++ [Span.new(close_part, style: close_style)])
 
         [{%ExRatatui.Widgets.Paragraph{text: [line], style: style}, Layout.to_rect(item.rect)}]
       end)

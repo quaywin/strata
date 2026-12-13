@@ -4,7 +4,7 @@ defmodule Strata.UI.Components.ConnectionURI do
   and structured field definitions for `Strata.UI.Components.ConnectionModal`.
   """
 
-  alias Strata.Core.{EnvResolver, SafeMode}
+  alias Strata.Core.{ConnectionEnv, EnvResolver, SafeMode}
 
   @doc """
   Parses a database URI (`postgres://...`, `mysql://...`) or SQLite file path into field attributes.
@@ -59,6 +59,251 @@ defmodule Strata.UI.Components.ConnectionURI do
   end
 
   def parse_uri(_), do: :error
+
+  @doc """
+  Formats a `%ConnectionProfile{}` or `%ConnectionModal{}` into a connection URI string
+  (or file path for SQLite). Pass `include_password?: true` to include the raw password;
+  defaults to masking non-empty passwords as `***`.
+  """
+  @spec format_uri(map(), keyword()) :: String.t()
+  def format_uri(profile_or_modal, opts \\ []) when is_map(profile_or_modal) do
+    include_password? = Keyword.get(opts, :include_password?, false)
+    driver = Strata.Adapter.normalize_driver(Map.get(profile_or_modal, :driver))
+
+    if driver == :sqlite do
+      db = profile_or_modal |> Map.get(:database) |> to_string() |> String.trim()
+      if db == "", do: ":memory:", else: db
+    else
+      scheme = if driver == :mysql, do: "mysql", else: "postgres"
+      host = non_empty_or(Map.get(profile_or_modal, :host), "localhost")
+      port = Map.get(profile_or_modal, :port) || default_port(driver)
+      db = profile_or_modal |> Map.get(:database) |> to_string() |> String.trim()
+      user = profile_or_modal |> Map.get(:username) |> to_string()
+      pass = profile_or_modal |> Map.get(:password) |> to_string()
+
+      userinfo = format_userinfo(user, pass, include_password?)
+      auth_part = if userinfo != "", do: "#{userinfo}@", else: ""
+
+      ssl_query =
+        if ssl_enabled?(profile_or_modal) do
+          if driver == :mysql, do: "?ssl-mode=REQUIRED", else: "?sslmode=require"
+        else
+          ""
+        end
+
+      "#{scheme}://#{auth_part}#{host}:#{port}/#{db}#{ssl_query}"
+    end
+  end
+
+  @doc """
+  Formats a ready-to-run terminal CLI command (`psql`, `mysql`, `sqlite3`) for the profile or modal.
+  Pass `include_password?: true` to embed the raw password; defaults to omitting/prompting for passwords.
+  """
+  @spec format_cli_command(map(), keyword()) :: String.t()
+  def format_cli_command(profile_or_modal, opts \\ []) when is_map(profile_or_modal) do
+    include_password? = Keyword.get(opts, :include_password?, false)
+    driver = Strata.Adapter.normalize_driver(Map.get(profile_or_modal, :driver))
+
+    case driver do
+      :sqlite ->
+        db = format_uri(profile_or_modal)
+        "sqlite3 #{shell_quote(db)}"
+
+      :postgres ->
+        pass = profile_or_modal |> Map.get(:password) |> to_string()
+
+        uri =
+          if include_password? and pass != "" do
+            format_uri(profile_or_modal, include_password?: true)
+          else
+            format_uri(Map.put(profile_or_modal, :password, ""), include_password?: false)
+          end
+
+        "psql \"#{uri}\""
+
+      :mysql ->
+        host = non_empty_or(Map.get(profile_or_modal, :host), "localhost")
+        port = Map.get(profile_or_modal, :port) || default_port(:mysql)
+        user = non_empty_or(Map.get(profile_or_modal, :username), default_username(:mysql))
+        pass = profile_or_modal |> Map.get(:password) |> to_string()
+        db = profile_or_modal |> Map.get(:database) |> to_string() |> String.trim()
+
+        pass_flag =
+          cond do
+            pass == "" -> ""
+            include_password? -> " -p#{shell_quote(pass)}"
+            true -> " -p"
+          end
+
+        db_part = if db != "", do: " #{shell_quote(db)}", else: ""
+        ssl_flag = if ssl_enabled?(profile_or_modal), do: " --ssl-mode=REQUIRED", else: ""
+
+        "mysql -h #{shell_quote(host)} -P #{port} -u #{shell_quote(user)}#{pass_flag}#{db_part}#{ssl_flag}"
+    end
+  end
+
+  @doc """
+  Formats a `.env`-ready `DATABASE_URL="..."` snippet for the profile or modal.
+  """
+  @spec format_env_snippet(map(), keyword()) :: String.t()
+  def format_env_snippet(profile_or_modal, opts \\ []) when is_map(profile_or_modal) do
+    ~s(DATABASE_URL="#{format_uri(profile_or_modal, opts)}")
+  end
+
+  @doc """
+  Resolves inline SSH or referenced `SSHProfileStore` details for `profile_or_modal`.
+  Returns `nil` when no SSH tunnel is configured.
+  """
+  @spec resolve_ssh_details(map()) :: map() | nil
+  def resolve_ssh_details(profile_or_modal) when is_map(profile_or_modal) do
+    ssh_map = Map.get(profile_or_modal, :ssh)
+    ssh_mode = Map.get(profile_or_modal, :ssh_mode)
+    manual_host = to_string(Map.get(profile_or_modal, :ssh_host) || "") |> String.trim()
+    ssh_id = to_string(Map.get(profile_or_modal, :ssh_profile_id) || "") |> String.trim()
+
+    cond do
+      is_map(ssh_map) and to_string(Map.get(ssh_map, :host) || "") |> String.trim() != "" ->
+        host = String.trim(to_string(Map.get(ssh_map, :host)))
+        port = Map.get(ssh_map, :port) || 22
+        username = to_string(Map.get(ssh_map, :username) || "") |> String.trim()
+        password = to_string(Map.get(ssh_map, :password) || "")
+        identity_file = to_string(Map.get(ssh_map, :identity_file) || "") |> String.trim()
+        user_part = if username != "", do: "#{username}@", else: ""
+
+        %{
+          host: host,
+          port: port,
+          username: username,
+          password: password,
+          identity_file: identity_file,
+          label: "Manual (#{user_part}#{host}:#{port})"
+        }
+
+      ssh_mode == :manual and manual_host != "" ->
+        port = Map.get(profile_or_modal, :ssh_port) || 22
+        username = to_string(Map.get(profile_or_modal, :ssh_username) || "") |> String.trim()
+        password = to_string(Map.get(profile_or_modal, :ssh_password) || "")
+
+        identity_file =
+          to_string(Map.get(profile_or_modal, :ssh_identity_file) || "") |> String.trim()
+
+        user_part = if username != "", do: "#{username}@", else: ""
+
+        %{
+          host: manual_host,
+          port: port,
+          username: username,
+          password: password,
+          identity_file: identity_file,
+          label: "Manual (#{user_part}#{manual_host}:#{port})"
+        }
+
+      ssh_id != "" and ssh_mode != :none ->
+        profile =
+          try do
+            Strata.SSHProfileStore.get_profile(ssh_id)
+          catch
+            _, _ -> nil
+          end
+
+        case profile do
+          %{host: sh} = p when is_binary(sh) and sh != "" ->
+            %{
+              host: String.trim(sh),
+              port: Map.get(p, :port) || 22,
+              username: to_string(Map.get(p, :username) || "") |> String.trim(),
+              password: to_string(Map.get(p, :password) || ""),
+              identity_file: to_string(Map.get(p, :identity_file) || "") |> String.trim(),
+              label: format_ssh_profile_label(p, ssh_id)
+            }
+
+          _ ->
+            %{
+              host: ssh_id,
+              port: 22,
+              username: "",
+              password: "",
+              identity_file: "",
+              label: format_ssh_profile_label(profile, ssh_id)
+            }
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  @doc """
+  Formats an `ssh -N -L ...` port-forwarding command when an SSH tunnel is configured.
+  Returns `nil` if no SSH tunnel is configured or for SQLite.
+  """
+  @spec format_ssh_command(map()) :: String.t() | nil
+  def format_ssh_command(profile_or_modal) when is_map(profile_or_modal) do
+    driver = Strata.Adapter.normalize_driver(Map.get(profile_or_modal, :driver))
+
+    if driver == :sqlite do
+      nil
+    else
+      case resolve_ssh_details(profile_or_modal) do
+        nil ->
+          nil
+
+        ssh ->
+          db_host = non_empty_or(Map.get(profile_or_modal, :host), "localhost")
+          db_port = Map.get(profile_or_modal, :port) || default_port(driver)
+          user_at = if ssh.username != "", do: "#{ssh.username}@", else: ""
+          port_flag = if ssh.port != 22, do: " -p #{ssh.port}", else: ""
+
+          key_flag =
+            if ssh.identity_file != "", do: " -i #{shell_quote(ssh.identity_file)}", else: ""
+
+          "ssh -N -L 15432:#{db_host}:#{db_port} #{user_at}#{ssh.host}#{port_flag}#{key_flag}"
+      end
+    end
+  end
+
+  defp format_userinfo("", "", _include_password?), do: ""
+  defp format_userinfo("", _pass, _include_password?), do: ""
+
+  defp format_userinfo(user, "", _include_password?) do
+    encode_uri_component(user)
+  end
+
+  defp format_userinfo(user, pass, true) do
+    "#{encode_uri_component(user)}:#{encode_uri_component(pass)}"
+  end
+
+  defp format_userinfo(user, _pass, false) do
+    "#{encode_uri_component(user)}:***"
+  end
+
+  defp encode_uri_component(str) when is_binary(str) do
+    if EnvResolver.has_env_placeholder?(str) do
+      str
+    else
+      URI.encode(str, &URI.char_unreserved?/1)
+    end
+  end
+
+  defp ssl_enabled?(map) do
+    opts = Map.get(map, :options) || %{}
+
+    Map.get(map, :ssl) == true or
+      (is_map(opts) and (Map.get(opts, :ssl) == true or Map.get(opts, "ssl") == true))
+  end
+
+  defp non_empty_or(val, fallback) do
+    trimmed = val |> to_string() |> String.trim()
+    if trimmed == "", do: fallback, else: trimmed
+  end
+
+  defp shell_quote(str) do
+    if Regex.match?(~r/^[A-Za-z0-9_.\-:\/~]+$/, str) do
+      str
+    else
+      "'" <> String.replace(str, "'", "'\"'\"'") <> "'"
+    end
+  end
 
   @doc "Applies a parsed connection URI or SQLite file path onto the modal state if valid."
   def apply_uri(modal, input) when is_binary(input) do
@@ -122,6 +367,14 @@ defmodule Strata.UI.Components.ConnectionURI do
     end)
   end
 
+  def dropdown_options(modal, :environment, _drivers, _safety_modes) do
+    current = ConnectionEnv.normalize(Map.get(modal, :environment))
+
+    Enum.map(ConnectionEnv.all(), fn env ->
+      %{value: env, label: ConnectionEnv.label(env), selected?: env == current}
+    end)
+  end
+
   def dropdown_options(modal, :ssh_profile_id, _drivers, _safety_modes) do
     current = current_ssh_option(modal)
     profiles = list_ssh_profiles()
@@ -151,6 +404,9 @@ defmodule Strata.UI.Components.ConnectionURI do
 
   @doc "Builds structured render metadata (`title`, `fields`, `status_message`) for `ConnectionModal`."
   def render_spec(modal, area, visible_fields_list, drivers, safety_modes) do
+    reveal? = Map.get(modal, :reveal_password?, false) == true
+    env_val = ConnectionEnv.normalize(Map.get(modal, :environment))
+
     ssh_display =
       case modal.ssh_mode do
         :manual ->
@@ -170,11 +426,21 @@ defmodule Strata.UI.Components.ConnectionURI do
           "(None)"
       end
 
+    pass_raw = to_string(modal.password || "")
+    ssh_pass_raw = to_string(modal.ssh_password || "")
+
+    pass_display =
+      if reveal?, do: pass_raw, else: String.duplicate("*", String.length(pass_raw))
+
+    ssh_pass_display =
+      if reveal?, do: ssh_pass_raw, else: String.duplicate("*", String.length(ssh_pass_raw))
+
     all_field_defs = %{
       name: %{
         label: "Name",
         key: :name,
         value: if(modal.name == "", do: "(Type Name or Paste URI...)", else: modal.name),
+        placeholder?: modal.name == "",
         type: :text
       },
       driver: %{
@@ -185,7 +451,12 @@ defmodule Strata.UI.Components.ConnectionURI do
         options: Enum.map(drivers, &Atom.to_string/1)
       },
       host: %{label: "Host", key: :host, value: modal.host, type: :text},
-      port: %{label: "Port", key: :port, value: Integer.to_string(modal.port), type: :text},
+      port: %{
+        label: "Port",
+        key: :port,
+        value: if(modal.port in [nil, 0], do: "", else: Integer.to_string(modal.port)),
+        type: :text
+      },
       database: %{
         label: if(modal.driver == :sqlite, do: "DB File Path", else: "Database"),
         key: :database,
@@ -196,7 +467,8 @@ defmodule Strata.UI.Components.ConnectionURI do
       password: %{
         label: "Password",
         key: :password,
-        value: String.duplicate("*", String.length(modal.password)),
+        value: pass_display,
+        revealed?: reveal?,
         type: :password
       },
       ssl: %{
@@ -218,6 +490,14 @@ defmodule Strata.UI.Components.ConnectionURI do
         type: :select,
         options: Enum.map(safety_modes, &SafeMode.label/1)
       },
+      environment: %{
+        label: "Environment",
+        key: :environment,
+        value: ConnectionEnv.label(env_val),
+        style_fg: ConnectionEnv.color(env_val),
+        type: :select,
+        options: Enum.map(ConnectionEnv.all(), &ConnectionEnv.label/1)
+      },
       ssh_profile_id: %{
         label: "SSH Tunnel",
         key: :ssh_profile_id,
@@ -228,7 +508,8 @@ defmodule Strata.UI.Components.ConnectionURI do
       ssh_port: %{
         label: "SSH Port",
         key: :ssh_port,
-        value: Integer.to_string(modal.ssh_port || 22),
+        value:
+          if(modal.ssh_port in [nil, 0], do: "", else: Integer.to_string(modal.ssh_port || 22)),
         type: :text
       },
       ssh_username: %{
@@ -240,7 +521,8 @@ defmodule Strata.UI.Components.ConnectionURI do
       ssh_password: %{
         label: "SSH Password",
         key: :ssh_password,
-        value: String.duplicate("*", String.length(modal.ssh_password || "")),
+        value: ssh_pass_display,
+        revealed?: reveal?,
         type: :password
       },
       ssh_identity_file: %{
@@ -251,6 +533,7 @@ defmodule Strata.UI.Components.ConnectionURI do
             do: "(Optional, e.g. ~/.ssh/id_ed25519)",
             else: modal.ssh_identity_file
           ),
+        placeholder?: modal.ssh_identity_file == "",
         type: :text
       },
       test_button: %{label: "[⚡ Test Connection]", key: :test_button, type: :button},
@@ -280,11 +563,33 @@ defmodule Strata.UI.Components.ConnectionURI do
           else: nil
         )
 
+    fields =
+      Enum.map(visible_fields_list, fn key ->
+        f = Map.fetch!(all_field_defs, key)
+
+        if key == modal.focused_field and f.type in [:text, :password] do
+          len =
+            if Map.get(f, :placeholder?) == true,
+              do: 0,
+              else: String.length(to_string(f.value || ""))
+
+          pos =
+            case Map.get(modal, :cursor_pos) do
+              p when is_integer(p) -> max(0, min(p, len))
+              _ -> len
+            end
+
+          Map.put(f, :cursor_pos, pos)
+        else
+          f
+        end
+      end)
+
     %{
       title: "CONNECTION PROFILE (" <> String.upcase(Atom.to_string(modal.driver)) <> ")",
       area: area,
       focused_field: modal.focused_field,
-      fields: Enum.map(visible_fields_list, &Map.fetch!(all_field_defs, &1)),
+      fields: fields,
       status: modal.status,
       status_message: status_message
     }

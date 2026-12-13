@@ -8,6 +8,7 @@ defmodule Strata.UI.Handlers.Modals do
     ActionsModal,
     AISettingsModal,
     ConfirmModal,
+    ConnectionInfoModal,
     ConnectionModal,
     DataGrid,
     ExportModal,
@@ -25,6 +26,9 @@ defmodule Strata.UI.Handlers.Modals do
   alias Strata.UI.{Renderer, StateHelpers}
 
   defdelegate open_actions_modal(app), to: ModalActions
+  defdelegate open_connection_info_modal(app), to: ModalActions
+  defdelegate probe_connection_info_async(state), to: ModalActions
+  defdelegate handle_connection_info_probed(state, profile_id, res), to: ModalActions
   defdelegate open_update_modal(app), to: ModalActions
   defdelegate open_query_history_modal(app, opts \\ []), to: ModalActions
   defdelegate open_save_bookmark_modal(app), to: ModalActions
@@ -348,6 +352,24 @@ defmodule Strata.UI.Handlers.Modals do
     end
   end
 
+  defp dispatch_by_modal_type(app, %ConnectionInfoModal{} = top, rest, key) do
+    case ConnectionInfoModal.handle_key(top, key) do
+      {:edit, modal} ->
+        {_popped, popped_app} = StateHelpers.pop_modal(app)
+        StateHelpers.push_modal(popped_app, ConnectionModal.new(profile: modal.profile))
+
+      {:probe, _modal} ->
+        probe_connection_info_async(app)
+
+      {:cancel, _modal} ->
+        {_popped, popped_app} = StateHelpers.pop_modal(app)
+        popped_app
+
+      %ConnectionInfoModal{} = updated_modal ->
+        %{app | modals: [updated_modal | rest]}
+    end
+  end
+
   defp dispatch_by_modal_type(app, %AISettingsModal{} = top, rest, key) do
     case AISettingsModal.handle_key(top, key) do
       {:save, modal} ->
@@ -607,11 +629,14 @@ defmodule Strata.UI.Handlers.Modals do
       |> Map.get(:fields, [])
 
     {input_fields, button_fields} = Enum.split_with(fields, &(&1.type != :button))
-    button_row_y = length(input_fields) + 1
+    inner_width = max(12, modal_area.width - 2)
+    row_map = Renderer.modal_field_row_map(input_fields, inner_width)
+    total_input_rows = Enum.reduce(row_map, 0, fn {_f, count}, acc -> acc + count end)
+    button_row_y = total_input_rows + 1
 
     cond do
-      rel_y < length(input_fields) ->
-        case Enum.at(input_fields, rel_y) do
+      rel_y < total_input_rows ->
+        case field_at_row(row_map, rel_y) do
           %{type: :info} ->
             app
 
@@ -620,7 +645,12 @@ defmodule Strata.UI.Handlers.Modals do
             open_modal_dropdown(%{app | modals: [updated_top | rest]}, updated_top, key)
 
           %{key: key} ->
-            %{app | modals: [%{top | focused_field: key} | rest]}
+            updated_top =
+              if is_struct(top, ConnectionModal),
+                do: %{top | focused_field: key, cursor_pos: nil},
+                else: %{top | focused_field: key}
+
+            %{app | modals: [updated_top | rest]}
 
           nil ->
             app
@@ -628,7 +658,7 @@ defmodule Strata.UI.Handlers.Modals do
 
       rel_y == button_row_y and button_fields != [] ->
         rel_x = x - modal_area.x - 1
-        layout = Renderer.modal_button_bar_layout(button_fields, modal_area.width - 2)
+        layout = Renderer.modal_button_bar_layout(button_fields, inner_width)
 
         case Enum.find(layout.all, fn item -> rel_x >= item.start_x and rel_x <= item.end_x end) do
           %{key: btn_key} -> activate_modal_button(app, top, rest, btn_key, key_dispatch_fn)
@@ -637,6 +667,16 @@ defmodule Strata.UI.Handlers.Modals do
 
       true ->
         app
+    end
+  end
+
+  defp field_at_row([], _target_y), do: nil
+
+  defp field_at_row([{field, count} | rest], target_y) do
+    if target_y < count do
+      field
+    else
+      field_at_row(rest, target_y - count)
     end
   end
 

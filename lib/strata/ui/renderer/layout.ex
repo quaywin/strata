@@ -140,13 +140,15 @@ defmodule Strata.UI.Renderer.Layout do
     new_btn_w = String.length(new_btn_label)
     max_tabs_right = tabs_area.x + tabs_area.width - new_btn_w - 1
 
-    visible_tabs = window_tabs_to_fit(tabs, active_id, max(14, max_tabs_right - tabs_area.x))
+    visible_tabs = window_tabs_to_fit(tabs, active_id, max(14, max_tabs_right - tabs_area.x), app)
 
     {rev_items, cursor_x} =
       Enum.reduce(visible_tabs, {[], tabs_area.x}, fn tab, {acc, x_acc} ->
         kind = Map.get(tab, :kind, :query)
         active? = tab.id == active_id
-        {main, close, w} = tab_label_parts(tab, active_id)
+        env = resolve_tab_env(tab, app)
+        env_badge = Strata.Core.ConnectionEnv.badge(env)
+        {main, close, w} = tab_label_parts(tab, active_id, env_badge)
         label = main <> close
 
         if x_acc + w <= max_tabs_right or acc == [] do
@@ -165,6 +167,8 @@ defmodule Strata.UI.Renderer.Layout do
             id: tab.id,
             kind: kind,
             active?: active?,
+            environment: env,
+            env_badge: env_badge,
             label: String.slice(label, 0, clamped_w),
             rect: rect,
             close_rect: close_rect
@@ -186,7 +190,7 @@ defmodule Strata.UI.Renderer.Layout do
     %{tabs: Enum.reverse(rev_items), new_sql_rect: new_sql_rect}
   end
 
-  defp tab_label_parts(tab, _active_id) do
+  defp tab_label_parts(tab, _active_id, env_badge) do
     kind = Map.get(tab, :kind, :query)
 
     # Single-column BMP symbols guarantee display width == String.length for exact click hit-testing
@@ -198,19 +202,49 @@ defmodule Strata.UI.Renderer.Layout do
         do: String.slice(raw_name, 0, 17) <> "...",
         else: raw_name
 
-    main = " #{icon} #{short_name} "
+    badge_part = if env_badge, do: "#{env_badge} ", else: ""
+    main = " #{badge_part}#{icon} #{short_name} "
     close = "[×] "
     {main, close, String.length(main) + String.length(close)}
   end
 
-  defp window_tabs_to_fit([], _active_id, _avail_w), do: []
+  defp resolve_tab_env(tab, app) do
+    profile_id = Map.get(tab, :profile_id)
 
-  defp window_tabs_to_fit(tabs, active_id, avail_w) do
+    if is_binary(profile_id) and profile_id != "" do
+      sb_nodes = get_in(app, [:sidebar, :nodes]) || []
+
+      case Enum.find(sb_nodes, &(Map.get(&1, :id) == profile_id)) do
+        %{environment: env} ->
+          Strata.Core.ConnectionEnv.normalize(env)
+
+        _ ->
+          try do
+            if Process.whereis(Strata.ConfigStore) do
+              Strata.Core.ConnectionEnv.get(Strata.ConfigStore.get_profile(profile_id))
+            else
+              :none
+            end
+          rescue
+            _ -> :none
+          catch
+            _, _ -> :none
+          end
+      end
+    else
+      :none
+    end
+  end
+
+  defp window_tabs_to_fit([], _active_id, _avail_w, _app), do: []
+
+  defp window_tabs_to_fit(tabs, active_id, avail_w, app) do
     active_idx = Enum.find_index(tabs, &(&1.id == active_id)) || 0
 
     widths =
       Enum.map(tabs, fn tab ->
-        {_main, _close, w} = tab_label_parts(tab, active_id)
+        env_badge = tab |> resolve_tab_env(app) |> Strata.Core.ConnectionEnv.badge()
+        {_main, _close, w} = tab_label_parts(tab, active_id, env_badge)
         w
       end)
 

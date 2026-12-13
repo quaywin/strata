@@ -120,13 +120,31 @@ defmodule Strata.UI.Renderer.Sidebar do
           {type_icon(item.type, item.expanded?, item.has_children?), %Style{}, %Style{}}
       end
 
-    plain = "#{indent}#{glyph} #{item.label}#{count_suffix}"
+    env = if item.type == :connection, do: Map.get(item, :environment, :none), else: :none
+    env_badge = Strata.Core.ConnectionEnv.badge(env)
+
+    badge_text = if env_badge, do: "#{env_badge} ", else: ""
+    plain = "#{indent}#{glyph} #{badge_text}#{item.label}#{count_suffix}"
+
+    badge_spans =
+      if env_badge do
+        [
+          Span.new(badge_text,
+            style: %Style{fg: Strata.Core.ConnectionEnv.color(env), modifiers: [:bold]}
+          )
+        ]
+      else
+        []
+      end
 
     spans =
       [
-        Span.new("#{indent}#{glyph} ", style: glyph_style),
-        Span.new(item.label, style: label_style)
+        Span.new("#{indent}#{glyph} ", style: glyph_style)
       ] ++
+        badge_spans ++
+        [
+          Span.new(item.label, style: label_style)
+        ] ++
         if(count_suffix != "",
           do: [Span.new(count_suffix, style: %Style{fg: :dark_gray})],
           else: []

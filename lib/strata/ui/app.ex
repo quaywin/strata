@@ -519,6 +519,10 @@ defmodule Strata.UI.App do
     {:noreply, Modals.handle_connection_test_finished(state, res)}
   end
 
+  def handle_info({:connection_info_probed, profile_id, res}, state) do
+    {:noreply, Modals.handle_connection_info_probed(state, profile_id, res)}
+  end
+
   def handle_info({:ai_cli_test_finished, res}, state) do
     {:noreply, Modals.handle_ai_cli_test_finished(state, res)}
   end

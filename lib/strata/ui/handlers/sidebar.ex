@@ -222,9 +222,16 @@ defmodule Strata.UI.Handlers.Sidebar do
       |> Map.new(&{&1.id, &1})
 
     Enum.map(profiles, fn profile ->
+      env = Strata.Core.ConnectionEnv.get(profile)
+
       case Map.get(existing_by_id, profile.id) do
-        nil -> Sidebar.idle_node(profile)
-        existing -> %{existing | label: Strata.SchemaInspector.connection_label(profile)}
+        nil ->
+          Sidebar.idle_node(profile)
+
+        existing ->
+          existing
+          |> Map.put(:label, Strata.SchemaInspector.connection_label(profile))
+          |> Map.put(:environment, env)
       end
     end)
   end

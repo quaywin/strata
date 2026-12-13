@@ -17,13 +17,18 @@ defmodule Strata.Adapter do
               host :: String.t(),
               port :: integer()
             ) :: :ok | {:error, term()}
+  @callback probe_connection(
+              profile :: ConnectionProfile.t(),
+              host :: String.t(),
+              port :: integer()
+            ) :: {:ok, map()} | {:error, term()}
   @callback execute_query(conn :: conn(), sql :: String.t(), params :: list()) ::
               {:ok, %{columns: [String.t()], rows: [list()]}} | {:error, term()}
   @callback list_schemas(conn :: conn()) :: [String.t()]
   @callback list_tables(conn :: conn(), schema :: String.t()) :: [String.t()]
   @callback close(conn :: conn()) :: :ok
 
-  @optional_callbacks [test_connection: 3]
+  @optional_callbacks [test_connection: 3, probe_connection: 3]
 
   @doc """
   Executes `fun` inside an isolated monitored process so driver-level `trap_exit`

@@ -23,6 +23,27 @@ defmodule Strata.Adapter.SQLite do
   end
 
   @impl true
+  def probe_connection(%ConnectionProfile{} = profile, host, port) do
+    case connect(profile, host, port) do
+      {:ok, conn} ->
+        try do
+          version =
+            case execute_query(conn, "SELECT sqlite_version()", []) do
+              {:ok, %{rows: [[v | _] | _]}} -> "SQLite #{v}"
+              _ -> "SQLite"
+            end
+
+          {:ok, %{server_version: version}}
+        after
+          close(conn)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @impl true
   def execute_query(conn, sql, params) do
     case Exqlite.Sqlite3.prepare(conn, sql) do
       {:ok, stmt} ->

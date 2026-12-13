@@ -41,6 +41,7 @@ defmodule Strata.UI.Components.Sidebar do
         has_children?: has_children?,
         child_count: length(children),
         schema: Map.get(node, :schema),
+        environment: Map.get(node, :environment, :none),
         selected?: id == selected_id
       }
 
@@ -198,6 +199,15 @@ defmodule Strata.UI.Components.Sidebar do
             )
         end
 
+      "i" ->
+        Strata.UI.Handlers.ModalActions.open_connection_info_modal(app)
+
+      "y" ->
+        copy_selected_connection_uri(app)
+
+      "p" ->
+        duplicate_selected_connection(app)
+
       "d" ->
         delete_selected_connection(app)
 
@@ -209,6 +219,47 @@ defmodule Strata.UI.Components.Sidebar do
 
       _other ->
         app
+    end
+  end
+
+  defp copy_selected_connection_uri(app) do
+    case resolve_profile_for_selection(app) do
+      nil ->
+        %{app | status_message: "No connection selected to copy"}
+
+      profile ->
+        uri = Strata.UI.Components.ConnectionURI.format_uri(profile, include_password?: false)
+
+        case Strata.Clipboard.copy(uri) do
+          :ok ->
+            %{
+              app
+              | status_message:
+                  "📋 Copied URI for '#{profile.name}' (press [i] for full info / password)"
+            }
+
+          {:error, _} ->
+            %{app | status_message: "📋 Copy failed (no OS clipboard tool)"}
+        end
+    end
+  end
+
+  defp duplicate_selected_connection(app) do
+    case resolve_profile_for_selection(app) do
+      nil ->
+        %{app | status_message: "No connection selected to duplicate"}
+
+      profile ->
+        modal =
+          Strata.UI.Components.ConnectionModal.new(
+            profile: profile,
+            id: nil,
+            name: "#{profile.name} (Copy)",
+            focused_field: :name,
+            status_message: "📋 Duplicated '#{profile.name}' — edit and press ctrl+s to save"
+          )
+
+        StateHelpers.push_modal(app, modal)
     end
   end
 

@@ -7,6 +7,7 @@ defmodule Strata.UI.Handlers.ModalActions do
   alias Strata.UI.Components.{
     ActionsModal,
     AISettingsModal,
+    ConnectionInfoModal,
     ConnectionModal,
     DataGrid,
     ExportModal,
@@ -35,6 +36,62 @@ defmodule Strata.UI.Handlers.ModalActions do
       )
 
     StateHelpers.push_modal(app, modal)
+  end
+
+  @doc "Opens the Connection Info & Copy modal for the selected sidebar or active tab profile."
+  def open_connection_info_modal(app) do
+    profile =
+      Sidebar.resolve_profile_for_selection(app) ||
+        StateHelpers.resolve_tab_profile(app, StateHelpers.active_tab(app))
+
+    case profile do
+      nil ->
+        %{app | status_message: "No database connection selected"}
+
+      %Strata.ConnectionProfile{} = prof ->
+        conn_status = Map.get(app.connection_statuses || %{}, prof.id, :idle)
+        modal = ConnectionInfoModal.new(prof, connection_status: conn_status)
+        next_app = StateHelpers.push_modal(app, modal)
+
+        if conn_status == :connected and Map.get(app, :terminal, false) do
+          caller = self()
+
+          Strata.TaskRunner.start(fn ->
+            res = Strata.ConnectionWorker.live_diagnostics(prof)
+            send(caller, {:connection_info_probed, prof.id, res})
+          end)
+        end
+
+        next_app
+    end
+  end
+
+  @doc "Starts an async probe for the active `%ConnectionInfoModal{}`."
+  def probe_connection_info_async(%{modals: [%ConnectionInfoModal{} = cim | rest]} = state) do
+    profile = cim.profile
+    caller = self()
+
+    Strata.TaskRunner.start(fn ->
+      res = Strata.ConnectionWorker.probe_connection(profile)
+      send(caller, {:connection_info_probed, profile.id, res})
+    end)
+
+    updated_cim = %{cim | status: :probing, status_message: "⏳ Probing connection..."}
+    %{state | modals: [updated_cim | rest]}
+  end
+
+  def probe_connection_info_async(state), do: state
+
+  @doc "Applies an async probe or live diagnostics result onto `%ConnectionInfoModal{}`."
+  def handle_connection_info_probed(state, profile_id, res) do
+    case state.modals do
+      [%ConnectionInfoModal{profile: %{id: ^profile_id}} = cim | rest] ->
+        updated_cim = ConnectionInfoModal.apply_probe_result(cim, res)
+        %{state | modals: [updated_cim | rest]}
+
+      _ ->
+        state
+    end
   end
 
   @doc "Opens the App Update modal and triggers an update check if needed."
@@ -229,7 +286,7 @@ defmodule Strata.UI.Handlers.ModalActions do
     caller = self()
 
     Strata.TaskRunner.start(fn ->
-      res = Strata.ConnectionWorker.test_connection(profile)
+      res = Strata.ConnectionWorker.probe_connection(profile)
       send(caller, {:connection_test_finished, res})
     end)
 
@@ -423,6 +480,15 @@ defmodule Strata.UI.Handlers.ModalActions do
 
       :sidebar_edit_conn ->
         Sidebar.handle_key(%{app | focus: :sidebar}, "e")
+
+      :sidebar_conn_info ->
+        open_connection_info_modal(app)
+
+      :sidebar_copy_uri ->
+        Sidebar.handle_key(%{app | focus: :sidebar}, "y")
+
+      :sidebar_duplicate_conn ->
+        Sidebar.handle_key(%{app | focus: :sidebar}, "p")
 
       :sidebar_delete_conn ->
         Sidebar.handle_key(%{app | focus: :sidebar}, "d")

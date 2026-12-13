@@ -36,6 +36,9 @@ defmodule Strata.UI.KeyRegistry do
     refresh: "r",
     sidebar_add_conn: "a",
     sidebar_edit_conn: "e",
+    sidebar_conn_info: "i",
+    sidebar_copy_uri: "y",
+    sidebar_duplicate_conn: "p",
     sidebar_delete_conn: "d",
     sidebar_refresh: "r",
     sidebar_disconnect: "u",
@@ -145,6 +148,7 @@ defmodule Strata.UI.KeyRegistry do
           spec(:open_schema_graph, "g", "Schema Graph", {:action, :open_schema_graph}),
           spec(:new_sql_tab, "ctrl+t", "New SQL Tab", {:action, :new_sql_tab}),
           spec(:sidebar_add_conn, "a", "Add Conn", {:action, :sidebar_add_conn}),
+          spec(:sidebar_conn_info, "i", "Info", {:action, :sidebar_conn_info}),
           spec(:sidebar_refresh, "r", "Refresh", {:action, :sidebar_refresh}),
           spec(:sidebar_filter, "/", "Find", {:action, :sidebar_filter}),
           spec(:open_actions, "?", "Actions", {:key, "?"})

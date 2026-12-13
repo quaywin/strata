@@ -198,6 +198,7 @@ defmodule Strata.UI.Components.ConnectionModalTest do
                :database,
                :auto_connect,
                :safety_mode,
+               :environment,
                :test_button,
                :save_button,
                :cancel_button
@@ -354,6 +355,203 @@ defmodule Strata.UI.Components.ConnectionModalTest do
 
       assert manual_modal.ssh_mode == :manual
       assert :ssh_host in ConnectionModal.visible_fields(manual_modal)
+    end
+  end
+
+  describe "rich cursor editing, password reveal, URI copy, environment, and rich test results" do
+    test "supports cursor movement, mid-string insert, delete, ctrl+a/e/u/k/w, and port editing" do
+      modal = ConnectionModal.new(host: "db.local", focused_field: :host)
+
+      # Move cursor left 3 chars (before "cal"), insert "prod." -> "db.prod.local"
+      m =
+        modal
+        |> ConnectionModal.handle_key(:left)
+        |> ConnectionModal.handle_key(:left)
+        |> ConnectionModal.handle_key(:left)
+        |> ConnectionModal.handle_key(:left)
+        |> ConnectionModal.handle_key(:left)
+        |> ConnectionModal.handle_key("prod.")
+
+      assert m.host == "db.prod.local"
+      assert m.cursor_pos == 8
+
+      # :delete removes character at cursor ('l')
+      m_del = ConnectionModal.handle_key(m, :delete)
+      assert m_del.host == "db.prod.ocal"
+      assert m_del.cursor_pos == 8
+
+      # :home / {:ctrl, "a"} jumps to 0, :end / {:ctrl, "e"} jumps to end
+      m_home = ConnectionModal.handle_key(m_del, {:ctrl, "a"})
+      assert m_home.cursor_pos == 0
+      m_end = ConnectionModal.handle_key(m_home, {:ctrl, "e"})
+      assert m_end.cursor_pos == String.length("db.prod.ocal")
+
+      # {:ctrl, "w"} deletes previous word (respecting host/path delimiters)
+      m_cw =
+        ConnectionModal.new(host: "alpha beta", focused_field: :host)
+        |> ConnectionModal.handle_key({:ctrl, "w"})
+
+      assert m_cw.host == "alpha "
+
+      m_cw_host =
+        ConnectionModal.new(host: "db.prod.local", focused_field: :host)
+        |> ConnectionModal.handle_key({:ctrl, "w"})
+
+      assert m_cw_host.host == "db.prod."
+
+      m_cw_path =
+        ConnectionModal.new(
+          driver: :sqlite,
+          database: "/var/data/app.sqlite",
+          focused_field: :database
+        )
+        |> ConnectionModal.handle_key({:ctrl, "w"})
+
+      assert m_cw_path.database == "/var/data/app."
+
+      # {:ctrl, "k"} deletes from cursor to end
+      m_ck =
+        ConnectionModal.new(host: "hello_world", focused_field: :host, cursor_pos: 5)
+        |> ConnectionModal.handle_key({:ctrl, "k"})
+
+      assert m_ck.host == "hello"
+
+      # {:ctrl, "u"} clears entire field including port
+      m_cu =
+        ConnectionModal.new(port: 5432, focused_field: :port)
+        |> ConnectionModal.handle_key({:ctrl, "u"})
+
+      assert m_cu.port == 0
+      assert m_cu.cursor_pos == 0
+
+      # Typing digits on cleared port sets new port cleanly
+      m_port = ConnectionModal.handle_key(m_cu, "5433")
+      assert m_port.port == 5433
+
+      # Tab resets cursor_pos to nil
+      m_tab = ConnectionModal.handle_key(m, :tab)
+      assert m_tab.cursor_pos == nil
+    end
+
+    test "ctrl+r toggles password visibility for password and ssh_password" do
+      modal =
+        ConnectionModal.new(
+          password: "secret",
+          ssh_mode: :manual,
+          ssh_host: "bastion",
+          ssh_password: "sshpw"
+        )
+
+      masked = ConnectionModal.render(modal, %{width: 72, height: 26})
+      pass_f = Enum.find(masked.fields, &(&1.key == :password))
+      ssh_pass_f = Enum.find(masked.fields, &(&1.key == :ssh_password))
+      assert pass_f.value == "******"
+      assert ssh_pass_f.value == "*****"
+      assert pass_f.revealed? == false
+
+      toggled = ConnectionModal.handle_key(modal, {:ctrl, "r"})
+      assert toggled.reveal_password? == true
+
+      shown = ConnectionModal.render(toggled, %{width: 72, height: 26})
+      pass_f2 = Enum.find(shown.fields, &(&1.key == :password))
+      ssh_pass_f2 = Enum.find(shown.fields, &(&1.key == :ssh_password))
+      assert pass_f2.value == "secret"
+      assert ssh_pass_f2.value == "sshpw"
+      assert pass_f2.revealed? == true
+    end
+
+    test "ctrl+y copies formatted URI (masked by default, raw when revealed)" do
+      Process.delete(:strata_test_clipboard)
+
+      modal =
+        ConnectionModal.new(
+          driver: :postgres,
+          host: "db.prod",
+          port: 5432,
+          database: "app",
+          username: "alice",
+          password: "s3cret",
+          ssl: true
+        )
+
+      m1 = ConnectionModal.handle_key(modal, {:ctrl, "y"})
+
+      assert Process.get(:strata_test_clipboard) ==
+               "postgres://alice:***@db.prod:5432/app?sslmode=require"
+
+      assert m1.status == :ok
+
+      m2 =
+        m1
+        |> ConnectionModal.handle_key({:ctrl, "r"})
+        |> ConnectionModal.handle_key({:ctrl, "y"})
+
+      assert Process.get(:strata_test_clipboard) ==
+               "postgres://alice:s3cret@db.prod:5432/app?sslmode=require"
+
+      assert m2.status_message =~ "(with password)"
+
+      # SQLite and passwordless Postgres omit "(masked)"
+      sq_modal = ConnectionModal.new(driver: :sqlite, database: "/tmp/local.db")
+      sq_copied = ConnectionModal.handle_key(sq_modal, {:ctrl, "y"})
+      assert Process.get(:strata_test_clipboard) == "/tmp/local.db"
+      assert sq_copied.status_message == "📋 Copied DB path: /tmp/local.db"
+
+      no_pass = ConnectionModal.new(driver: :postgres, host: "localhost", password: "")
+      no_pass_copied = ConnectionModal.handle_key(no_pass, {:ctrl, "y"})
+      assert no_pass_copied.status_message =~ "Copied URI: "
+      refute no_pass_copied.status_message =~ "(masked)"
+    end
+
+    test "renders long focused host with horizontal scroll window cleanly in CellSession" do
+      long_host = "aurora-cluster-01.us-east-1.rds.amazonaws.com.internal.corp.example.net"
+      modal = ConnectionModal.new(host: long_host, focused_field: :host)
+      app = Strata.UI.App.new(window_size: {90, 28}) |> Strata.UI.App.push_modal(modal)
+
+      session = ExRatatui.CellSession.new(90, 28)
+      frame = %ExRatatui.Frame{width: 90, height: 28}
+      assert :ok == ExRatatui.CellSession.draw(session, Strata.UI.App.render(app, frame))
+
+      snap = ExRatatui.CellSession.take_cells(session)
+      text = Enum.map_join(snap.cells, "", & &1.symbol)
+      assert text =~ "‹"
+    end
+
+    test "environment cycling & dropdown auto-suggests confirm_writes for :prod when unrestricted" do
+      modal = ConnectionModal.new(focused_field: :environment, safety_mode: :unrestricted)
+
+      envs = ConnectionModal.dropdown_options(modal, :environment)
+      assert Enum.map(envs, & &1.value) == [:none, :local, :dev, :staging, :prod]
+
+      # Cycle backwards from :none -> :prod
+      prod_modal = ConnectionModal.handle_key(modal, :left)
+      assert prod_modal.environment == :prod
+      assert prod_modal.safety_mode == :confirm_writes
+      assert prod_modal.status_message =~ "Confirm Writes"
+
+      prof = ConnectionModal.to_profile(prod_modal)
+      assert prof.options[:environment] == :prod
+
+      reopened = ConnectionModal.new(profile: prof)
+      assert reopened.environment == :prod
+
+      # Does not override explicit :read_only
+      ro_modal = ConnectionModal.new(safety_mode: :read_only)
+      ro_prod = ConnectionModal.apply_dropdown_selection(ro_modal, :environment, :prod)
+      assert ro_prod.safety_mode == :read_only
+    end
+
+    test "apply_test_result formats rich server version, ssh hop, and latency" do
+      modal = ConnectionModal.new()
+
+      res =
+        ConnectionModal.apply_test_result(
+          modal,
+          {:ok, %{latency_ms: 14, server_version: "PostgreSQL 16.4", ssh?: true}}
+        )
+
+      assert res.status == :ok
+      assert res.status_message == "⚡ Connected — PostgreSQL 16.4 via SSH (14ms)"
     end
   end
 end

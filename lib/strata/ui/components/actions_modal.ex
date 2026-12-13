@@ -94,6 +94,21 @@ defmodule Strata.UI.Components.ActionsModal do
         shortcut: KeyRegistry.shortcut_label(:sidebar_edit_conn)
       },
       %{
+        id: :sidebar_conn_info,
+        label: "Connection Info & Copy",
+        shortcut: KeyRegistry.shortcut_label(:sidebar_conn_info)
+      },
+      %{
+        id: :sidebar_copy_uri,
+        label: "Copy Connection URI",
+        shortcut: KeyRegistry.shortcut_label(:sidebar_copy_uri)
+      },
+      %{
+        id: :sidebar_duplicate_conn,
+        label: "Duplicate Selected Connection",
+        shortcut: KeyRegistry.shortcut_label(:sidebar_duplicate_conn)
+      },
+      %{
         id: :sidebar_delete_conn,
         label: "Delete Selected Connection",
         shortcut: KeyRegistry.shortcut_label(:sidebar_delete_conn)

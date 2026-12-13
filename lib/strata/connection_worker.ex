@@ -236,6 +236,119 @@ defmodule Strata.ConnectionWorker do
     end
   end
 
+  @doc """
+  Probes a `%ConnectionProfile{}` and returns rich connection metadata
+  (`{:ok, %{latency_ms: integer(), server_version: String.t() | nil, driver: atom(), ssh?: boolean()}}`)
+  or `{:error, reason}`.
+  """
+  @spec probe_connection(ConnectionProfile.t()) :: {:ok, map()} | {:error, term()}
+  def probe_connection(%ConnectionProfile{} = raw_profile) do
+    t0 = System.monotonic_time(:microsecond)
+    profile = EnvResolver.resolve_profile(raw_profile)
+    driver = Strata.Adapter.normalize_driver(profile.driver)
+    adapter = Strata.Adapter.for_driver(driver)
+
+    result =
+      if Code.ensure_loaded?(adapter) and function_exported?(adapter, :probe_connection, 3) do
+        case setup_network(profile, driver) do
+          {:ok, host, port, tunnel_pid} ->
+            ssh? = tunnel_pid != nil
+
+            try do
+              case adapter.probe_connection(profile, host, port) do
+                {:ok, info} when is_map(info) -> {:ok, Map.put(info, :ssh?, ssh?)}
+                {:error, reason} -> {:error, reason}
+              end
+            after
+              cleanup_tunnel(tunnel_pid)
+            end
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+      else
+        case test_connection(raw_profile) do
+          :ok -> {:ok, %{server_version: nil, ssh?: false}}
+          {:error, reason} -> {:error, reason}
+        end
+      end
+
+    case result do
+      {:ok, info} ->
+        latency_ms = max(0, div(System.monotonic_time(:microsecond) - t0, 1_000))
+
+        {:ok,
+         %{
+           latency_ms: latency_ms,
+           server_version: Map.get(info, :server_version),
+           driver: driver,
+           ssh?: Map.get(info, :ssh?, false)
+         }}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Returns live server version & latency diagnostics for an active supervised connection worker
+  when running, or `{:ok, %{status: :idle, latency_ms: nil, server_version: nil}}`.
+  """
+  @spec live_diagnostics(ConnectionProfile.t()) :: {:ok, map()} | {:error, term()}
+  def live_diagnostics(%ConnectionProfile{} = profile) do
+    running? =
+      Process.whereis(Strata.ConnectionRegistry) != nil and
+        match?({:ok, _}, ConnectionSupervisor.lookup_worker(profile.id))
+
+    if running? do
+      driver = Strata.Adapter.normalize_driver(profile.driver)
+
+      sql =
+        case driver do
+          :postgres -> "SHOW server_version"
+          :mysql -> "SELECT VERSION()"
+          :sqlite -> "SELECT sqlite_version()"
+          _ -> "SELECT 1"
+        end
+
+      t0 = System.monotonic_time(:microsecond)
+
+      case execute_control_query_for_profile(profile, sql) do
+        {:ok, %{rows: [[ver | _] | _]}} ->
+          latency_ms = max(0, div(System.monotonic_time(:microsecond) - t0, 1_000))
+
+          formatted_ver =
+            case driver do
+              :postgres -> "PostgreSQL #{ver}"
+              :sqlite -> "SQLite #{ver}"
+              :mysql -> format_mysql_diag_version(to_string(ver))
+              _ -> to_string(ver)
+            end
+
+          {:ok, %{status: :connected, latency_ms: latency_ms, server_version: formatted_ver}}
+
+        {:ok, _} ->
+          latency_ms = max(0, div(System.monotonic_time(:microsecond) - t0, 1_000))
+          {:ok, %{status: :connected, latency_ms: latency_ms, server_version: nil}}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      {:ok, %{status: :idle, latency_ms: nil, server_version: nil}}
+    end
+  end
+
+  defp format_mysql_diag_version(v) do
+    trimmed = String.trim(v)
+
+    cond do
+      trimmed == "" -> nil
+      String.contains?(String.downcase(trimmed), ["mariadb", "mysql"]) -> trimmed
+      true -> "MySQL #{trimmed}"
+    end
+  end
+
   def stop(pid) when is_pid(pid) or is_atom(pid) do
     GenServer.stop(pid)
   catch

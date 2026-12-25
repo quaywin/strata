@@ -552,6 +552,11 @@ defmodule Strata.UI.App do
     {:noreply, state, render?: false}
   end
 
+  def handle_info({:export_completed, format, file_path, result}, state) do
+    {:noreply,
+     Strata.UI.Handlers.GridEditing.apply_export_result(state, format, file_path, result)}
+  end
+
   def handle_info(
         {:table_schema_loaded, _req_id, profile_id, schema, table_name, {:ok, schema_info}},
         state

@@ -195,6 +195,57 @@ defmodule Strata.QueryBuilderTest do
       assert :passthrough = QueryBuilder.paginate_select_query("DELETE FROM users WHERE id = 1;")
       assert :passthrough = QueryBuilder.paginate_select_query("EXPLAIN SELECT * FROM users;")
       assert :passthrough = QueryBuilder.paginate_select_query("SELECT 1; SELECT 2;")
+
+      assert :passthrough =
+               QueryBuilder.paginate_select_query(
+                 "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d;"
+               )
+
+      assert {:paginated, q_wrapped, 100} =
+               QueryBuilder.paginate_select_query(
+                 ~s|SELECT "limit 10" FROM users WHERE note = 'a;b' -- LIMIT 5|
+               )
+
+      assert q_wrapped =~ "LIMIT 101 OFFSET 0"
+    end
+  end
+
+  describe "schema-aware coerce_value/4 and filter pagination" do
+    test "coerces UUID, integer, decimal, boolean, date, timestamp, and jsonb by SQL type" do
+      uuid_str = "01020304-0506-0708-090a-0b0c0d0e0f10"
+      expected_bin = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>>
+
+      assert QueryBuilder.coerce_value(uuid_str, nil, "uuid", driver: :postgres) == expected_bin
+      assert QueryBuilder.coerce_value(uuid_str, nil, "char(36)", driver: :mysql) == uuid_str
+      assert QueryBuilder.coerce_value("42", nil, "bigint") == 42
+      assert QueryBuilder.coerce_value("12.34", nil, "numeric") == Decimal.new("12.34")
+      assert QueryBuilder.coerce_value("yes", nil, "boolean") == true
+      assert QueryBuilder.coerce_value("2026-12-25", nil, "date") == ~D[2026-12-25]
+      assert QueryBuilder.coerce_value("08:30:00", nil, "time") == ~T[08:30:00]
+
+      assert QueryBuilder.coerce_value("2026-12-25 08:30:00", nil, "timestamp") ==
+               ~N[2026-12-25 08:30:00]
+
+      assert QueryBuilder.coerce_value(~s({"a":1}), nil, "jsonb", driver: :postgres) == %{
+               "a" => 1
+             }
+    end
+
+    test "build_filter_select/5 applies offset and coerces using column_types even when sample row is NULL" do
+      assert {:ok, {sql, params}} =
+               QueryBuilder.build_filter_select(
+                 :postgres,
+                 ~s|"public"."orders"|,
+                 ["id", "total"],
+                 %{mode: :builder, column: "id", op: :=, value: "99"},
+                 limit: 101,
+                 offset: 100,
+                 sample_row: [nil, nil],
+                 column_types: %{"id" => "integer"}
+               )
+
+      assert sql == ~s|SELECT * FROM "public"."orders" WHERE "id" = $1 LIMIT 101 OFFSET 100;|
+      assert params == [99]
     end
   end
 end

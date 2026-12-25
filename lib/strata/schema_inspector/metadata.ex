@@ -85,36 +85,39 @@ defmodule Strata.SchemaInspector.Metadata do
         pg_schema = if is_binary(schema) and schema != "", do: schema, else: "public"
 
         col_sql = """
-        SELECT c.column_name,
-               c.data_type,
-               c.is_nullable,
-               c.column_default,
+        SELECT a.attname AS column_name,
+               pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+               CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+               pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS column_default,
                COALESCE(
-                 (SELECT CASE tc.constraint_type
-                           WHEN 'PRIMARY KEY' THEN 'PRI'
-                           WHEN 'UNIQUE' THEN 'UNI'
-                           WHEN 'FOREIGN KEY' THEN 'FK'
+                 (SELECT CASE c.contype
+                           WHEN 'p' THEN 'PRI'
+                           WHEN 'f' THEN 'FK'
+                           WHEN 'u' THEN 'UNI'
                            ELSE ''
                          END
-                  FROM information_schema.key_column_usage kcu
-                  JOIN information_schema.table_constraints tc
-                    ON tc.constraint_name = kcu.constraint_name
-                   AND tc.table_schema = kcu.table_schema
-                   AND tc.table_name = kcu.table_name
-                  WHERE kcu.table_schema = c.table_schema
-                    AND kcu.table_name = c.table_name
-                    AND kcu.column_name = c.column_name
-                  ORDER BY CASE tc.constraint_type
-                             WHEN 'PRIMARY KEY' THEN 1
-                             WHEN 'FOREIGN KEY' THEN 2
+                  FROM pg_catalog.pg_constraint c
+                  WHERE c.conrelid = cl.oid
+                    AND a.attnum = ANY(c.conkey)
+                    AND c.contype IN ('p', 'f', 'u')
+                  ORDER BY CASE c.contype
+                             WHEN 'p' THEN 1
+                             WHEN 'f' THEN 2
                              ELSE 3
                            END
                   LIMIT 1),
                  ''
                ) AS key_type
-        FROM information_schema.columns c
-        WHERE c.table_schema = $1 AND c.table_name = $2
-        ORDER BY c.ordinal_position;
+        FROM pg_catalog.pg_class cl
+        JOIN pg_catalog.pg_namespace ns ON ns.oid = cl.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = cl.oid
+        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = cl.oid AND ad.adnum = a.attnum
+        WHERE ns.nspname = $1
+          AND cl.relname = $2
+          AND cl.relkind IN ('r', 'p', 'v', 'm')
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+        ORDER BY a.attnum;
         """
 
         fk_sql = """

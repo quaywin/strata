@@ -326,6 +326,39 @@ defmodule Strata.ConnectionWorkerTest do
     my_opts = Strata.Adapter.MySQL.mysql_opts(my_profile, "db.example.com", 3306)
     assert my_opts[:socket_options][:nodelay] == true
     assert my_opts[:socket_options][:keepalive] == true
+
+    # SSL mode resolution and query_timeout_ms
+    assert Strata.Adapter.resolve_ssl_option(%{}) == false
+    assert Strata.Adapter.resolve_ssl_option(%{ssl_mode: :require}) == [verify: :verify_none]
+
+    ca_opts =
+      Strata.Adapter.resolve_ssl_option(%{ssl_mode: :verify_ca, cacertfile: "/tmp/ca.pem"})
+
+    assert ca_opts[:verify] == :verify_peer
+    assert ca_opts[:cacertfile] == ~c"/tmp/ca.pem"
+
+    full_opts = Strata.Adapter.resolve_ssl_option(%{ssl: true})
+    assert full_opts[:verify] == :verify_peer
+    assert Keyword.has_key?(full_opts, :customize_hostname_check)
+
+    assert ConnectionWorker.query_timeout_ms(base_profile) == 30_000
+
+    assert ConnectionWorker.query_timeout_ms(%{base_profile | options: %{query_timeout: 90_000}}) ==
+             90_000
+
+    # SSH strict_host_key option
+    default_ssh_opts = SSHTunnel.build_ssh_opts(%SSHProfile{id: "s1", name: "s1", host: "h"})
+    assert default_ssh_opts[:silently_accept_hosts] == true
+
+    strict_ssh_opts =
+      SSHTunnel.build_ssh_opts(%SSHProfile{
+        id: "s2",
+        name: "s2",
+        host: "h",
+        strict_host_key: true
+      })
+
+    assert strict_ssh_opts[:silently_accept_hosts] == false
   end
 
   test "DataStore tracks pooled backend PIDs atomically and clears all on delete_backend_pid/1" do

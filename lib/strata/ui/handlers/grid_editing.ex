@@ -21,21 +21,30 @@ defmodule Strata.UI.Handlers.GridEditing do
       initial_text =
         cond do
           is_nil(raw_val) -> ""
-          is_binary(raw_val) -> String.replace(raw_val, ~r/[\r\n]+/, " ")
+          is_binary(raw_val) -> raw_val
           true -> Strata.Formatter.sanitize_cell(raw_val)
         end
 
-      ref = ExRatatui.text_input_new()
-      ExRatatui.text_input_set_value(ref, initial_text)
-      col_name = Enum.at(cols, c, "Cell")
+      if is_binary(raw_val) and String.contains?(raw_val, ["\n", "\r"]) do
+        %{
+          app
+          | status_message:
+              "⚠️ Cell contains newlines — press [p]/[enter] to inspect (inline edit is single-line)"
+        }
+      else
+        ref = ExRatatui.text_input_new()
+        ExRatatui.text_input_set_value(ref, initial_text)
+        col_name = Enum.at(cols, c, "Cell")
+        pk_warn = if grid.primary_keys == [], do: " · ⚠️ No PK", else: ""
 
-      app
-      |> StateHelpers.put_active_grid(%{grid | mode: :selecting, editing_cell: {r, c}})
-      |> Map.merge(%{
-        inline_input_ref: ref,
-        status_message:
-          "Editing #{col_name} (row #{r + 1}) · enter stage · ctrl+n NULL · esc cancel"
-      })
+        app
+        |> StateHelpers.put_active_grid(%{grid | mode: :selecting, editing_cell: {r, c}})
+        |> Map.merge(%{
+          inline_input_ref: ref,
+          status_message:
+            "Editing #{col_name} (row #{r + 1})#{pk_warn} · enter stage · ctrl+n NULL · esc cancel"
+        })
+      end
     else
       app
     end
@@ -82,15 +91,30 @@ defmodule Strata.UI.Handlers.GridEditing do
           end
 
         orig_val = (DataGrid.base_row_at(grid, r) || []) |> Enum.at(c, nil)
-        coerced = Strata.QueryBuilder.coerce_value(raw_input, orig_val)
+        col_name = Enum.at(grid.columns, c)
+        tab = StateHelpers.active_tab(app)
+        profile = StateHelpers.resolve_tab_profile(app, tab)
+        schema = (tab && Map.get(tab, :schema)) || app.selected_schema
+        driver = (profile && profile.driver) || :postgres
+
+        col_type =
+          if profile && is_binary(app.selected_table) && is_binary(col_name) do
+            Strata.QueryBuilder.column_type_map(profile.id, schema, app.selected_table)
+            |> Map.get(col_name)
+          end
+
+        coerced =
+          Strata.QueryBuilder.coerce_value(raw_input, orig_val, col_type, driver: driver)
+
         updated_grid = DataGrid.stage_cell_edit(grid, r, c, coerced)
+        pk_warn = if grid.primary_keys == [], do: " · ⚠️ No PK (WHERE matches all cols)", else: ""
 
         app
         |> StateHelpers.put_active_grid(updated_grid)
         |> Map.merge(%{
           inline_input_ref: nil,
           status_message:
-            "Staged change (#{DataGrid.dirty_count(updated_grid)} pending · ctrl+s commit · ctrl+z revert)"
+            "Staged change (#{DataGrid.dirty_count(updated_grid)} pending · ctrl+s commit · ctrl+z revert)#{pk_warn}"
         })
 
       other_key ->
@@ -195,36 +219,79 @@ defmodule Strata.UI.Handlers.GridEditing do
     end
   end
 
-  @doc "Exports current grid rows to CSV/JSON/SQL."
+  @doc "Exports current grid rows to CSV/JSON/SQL (async via TaskRunner in terminal mode)."
   def export_grid_data(app, modal, format, file_path, scope) do
     grid = app.datagrid_state || DataGrid.new()
+    tab = StateHelpers.active_tab(app)
+    profile = StateHelpers.resolve_tab_profile(app, tab)
+    schema = (tab && Map.get(tab, :schema)) || app.selected_schema
+    driver = (profile && profile.driver) || :postgres
+    table_name = app.selected_table || "export_table"
+    export_schema = if(driver == :postgres, do: schema, else: nil)
 
-    rows =
-      case scope do
-        :visible ->
-          layout = Renderer.layout(app.window_size, app.active_view)
-          %{grid_area: grid_area} = Renderer.datagrid_areas(layout.datagrid, app)
-          vh = max(1, grid_area.height - 3)
-          DataGrid.visible_rows(grid, vh)
-
-        _ ->
-          DataGrid.effective_rows(grid)
+    visible_rows =
+      if scope == :visible do
+        layout = Renderer.layout(app.window_size, app.active_view)
+        %{grid_area: grid_area} = Renderer.datagrid_areas(layout.datagrid, app)
+        vh = max(1, grid_area.height - 3)
+        DataGrid.visible_rows(grid, vh)
+      else
+        nil
       end
 
-    formatted =
-      ExportModal.format_export(modal, grid.columns, rows,
-        table_name: app.selected_table || "export_table"
-      )
+    partial_note =
+      if scope == :all and grid.has_more,
+        do: " (loaded rows only — more rows exist in DB)",
+        else: ""
+
+    export_opts = [
+      table_name: table_name,
+      schema: export_schema,
+      driver: driver
+    ]
+
+    if Map.get(app, :terminal, false) == true do
+      caller = self()
+
+      est_count =
+        if scope == :visible, do: length(visible_rows), else: DataGrid.effective_row_count(grid)
+
+      Strata.TaskRunner.start(fn ->
+        res = run_export(modal, grid, visible_rows, file_path, export_opts, partial_note)
+        send(caller, {:export_completed, format, file_path, res})
+      end)
+
+      %{
+        app
+        | status_message: "⏳ Exporting #{est_count} rows (#{format}) to #{file_path}..."
+      }
+    else
+      res = run_export(modal, grid, visible_rows, file_path, export_opts, partial_note)
+      apply_export_result(app, format, file_path, res)
+    end
+  end
+
+  @doc "Applies the result of a completed export onto app status message."
+  def apply_export_result(app, format, file_path, {:ok, row_count, partial_note}) do
+    %{
+      app
+      | status_message: "📤 Exported #{row_count} rows (#{format}) to #{file_path}#{partial_note}"
+    }
+  end
+
+  def apply_export_result(app, _format, _file_path, {:error, reason}) do
+    %{app | status_message: "❌ Export failed: #{Strata.Formatter.format_error(reason)}"}
+  end
+
+  defp run_export(modal, grid, visible_rows, file_path, export_opts, partial_note) do
+    rows = visible_rows || DataGrid.effective_rows(grid)
+    formatted = ExportModal.format_export(modal, grid.columns, rows, export_opts)
 
     case File.write(file_path, formatted) do
-      :ok ->
-        %{
-          app
-          | status_message: "📤 Exported #{length(rows)} rows (#{format}) to #{file_path}"
-        }
-
-      {:error, reason} ->
-        %{app | status_message: "❌ Export failed: #{Strata.Formatter.format_error(reason)}"}
+      :ok -> {:ok, length(rows), partial_note}
+      {:error, reason} -> {:error, reason}
     end
+  rescue
+    e -> {:error, Exception.message(e)}
   end
 end

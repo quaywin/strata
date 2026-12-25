@@ -9,8 +9,14 @@ defmodule Strata.Core.SafeMode do
   @type safety_mode :: :unrestricted | :confirm_writes | :read_only
 
   @read_only_prefixes ~w(SELECT WITH SHOW DESCRIBE DESC EXPLAIN PRAGMA VALUES TABLE)
+  @read_only_pragmas MapSet.new(~w(
+    table_info table_xinfo foreign_key_list foreign_key_check
+    index_list index_info index_xinfo integrity_check quick_check
+    collation_list compile_options database_list pragma_list
+  ))
   @destructive_ddl_re ~r/\b(DROP|TRUNCATE|ALTER|RENAME)\b/i
   @write_verb_re ~r/^\s*(INSERT|UPDATE|DELETE|REPLACE|MERGE|UPSERT|CREATE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|COPY|VACUUM|REINDEX|ATTACH|DETACH|DO|CALL)\b/i
+  @explain_analyze_re ~r/^\s*EXPLAIN\s+(?:\([^)]*\bANALYZE\b[^)]*\)|ANALYZE\b)\s*(.*)$/is
 
   @doc """
   Normalizes and returns the safety mode configured on `profile` (default `:unrestricted`).
@@ -75,23 +81,66 @@ defmodule Strata.Core.SafeMode do
           |> to_string()
           |> String.upcase()
 
-        stmt_read_only? =
-          first_word in @read_only_prefixes and not Regex.match?(@write_verb_re, stmt) and
-            not has_cte_write?(stmt)
+        explain_inner =
+          if first_word == "EXPLAIN" do
+            case Regex.run(@explain_analyze_re, stmt) do
+              [_, inner] -> inner
+              _ -> nil
+            end
+          end
 
-        ddl_destructive? = Regex.match?(@destructive_ddl_re, stmt)
+        inner_info =
+          if is_binary(explain_inner) and String.trim(explain_inner) != "" do
+            classify_sql(explain_inner)
+          end
+
+        stmt_read_only? =
+          cond do
+            inner_info != nil ->
+              inner_info.read_only?
+
+            first_word == "PRAGMA" ->
+              read_only_pragma?(stmt)
+
+            true ->
+              first_word in @read_only_prefixes and not Regex.match?(@write_verb_re, stmt) and
+                not has_cte_write?(stmt)
+          end
+
+        ddl_destructive? =
+          if inner_info != nil do
+            inner_info.destructive?
+          else
+            Regex.match?(@destructive_ddl_re, stmt)
+          end
 
         missing_where? =
-          Regex.match?(~r/^\s*(DELETE|UPDATE)\b/i, stmt) and
-            not Regex.match?(~r/\bWHERE\b/i, stmt)
+          if inner_info != nil do
+            inner_info.missing_where?
+          else
+            Regex.match?(~r/^\s*(DELETE|UPDATE)\b/i, stmt) and
+              not Regex.match?(~r/\bWHERE\b/i, stmt)
+          end
 
         reason =
           cond do
-            acc.reason != nil -> acc.reason
-            ddl_destructive? -> "Destructive DDL statement (#{first_word})"
-            missing_where? -> "#{first_word} without WHERE clause"
-            not stmt_read_only? -> "Write statement (#{first_word})"
-            true -> nil
+            acc.reason != nil ->
+              acc.reason
+
+            inner_info != nil and inner_info.reason != nil ->
+              "EXPLAIN ANALYZE: #{inner_info.reason}"
+
+            ddl_destructive? ->
+              "Destructive DDL statement (#{first_word})"
+
+            missing_where? ->
+              "#{first_word} without WHERE clause"
+
+            not stmt_read_only? ->
+              "Write statement (#{first_word})"
+
+            true ->
+              nil
           end
 
         %{
@@ -166,7 +215,36 @@ defmodule Strata.Core.SafeMode do
 
   defp has_cte_write?(stmt) do
     Regex.match?(~r/^\s*WITH\b/i, stmt) and
-      Regex.match?(~r/\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|MERGE\s+INTO)\b/i, stmt)
+      Regex.match?(
+        ~r/\b(?:INSERT\s+(?:IGNORE\s+|OR\s+\w+\s+)?INTO|UPDATE\s+(?:LOW_PRIORITY\s+|IGNORE\s+|ONLY\s+)?(?:\w+\.)*\w+(?:\s+(?:AS\s+)?\w+)?\s+SET|DELETE\s+FROM|MERGE\s+INTO)\b/i,
+        stmt
+      )
+  end
+
+  defp read_only_pragma?(stmt) do
+    trimmed = String.trim(stmt)
+
+    cond do
+      String.contains?(trimmed, "=") ->
+        false
+
+      true ->
+        case Regex.run(~r/^PRAGMA\s+(?:\w+\.)?(\w+)\s*(\()?/i, trimmed) do
+          [_, name, "("] ->
+            MapSet.member?(@read_only_pragmas, String.downcase(name))
+
+          [_, name] ->
+            String.downcase(name) not in [
+              "optimize",
+              "shrink_memory",
+              "wal_checkpoint",
+              "incremental_vacuum"
+            ]
+
+          _ ->
+            false
+        end
+    end
   end
 
   @doc false
@@ -199,6 +277,11 @@ defmodule Strata.Core.SafeMode do
   # Double-quoted identifier ("..." with "" or \" escapes)
   defp do_scan(<<?", rest::binary>>, cur, acc, :top) do
     do_scan(skip_double_quote(rest), ["_id_" | cur], acc, :top)
+  end
+
+  # MySQL backtick-quoted identifier (`...` with `` escapes)
+  defp do_scan(<<?`, rest::binary>>, cur, acc, :top) do
+    do_scan(skip_backtick_quote(rest), ["_id_" | cur], acc, :top)
   end
 
   # PostgreSQL dollar-quoted string/block ($$...$$ or $tag$...$tag$)
@@ -250,6 +333,11 @@ defmodule Strata.Core.SafeMode do
   defp skip_double_quote(<<"\\\"", rest::binary>>), do: skip_double_quote(rest)
   defp skip_double_quote(<<?", rest::binary>>), do: rest
   defp skip_double_quote(<<_, rest::binary>>), do: skip_double_quote(rest)
+
+  defp skip_backtick_quote(""), do: ""
+  defp skip_backtick_quote(<<"``", rest::binary>>), do: skip_backtick_quote(rest)
+  defp skip_backtick_quote(<<?`, rest::binary>>), do: rest
+  defp skip_backtick_quote(<<_, rest::binary>>), do: skip_backtick_quote(rest)
 
   defp parse_dollar_tag(<<?$, rest::binary>>, acc) do
     tag = "$" <> (acc |> Enum.reverse() |> IO.iodata_to_binary()) <> "$"

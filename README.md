@@ -168,6 +168,23 @@ All local state is stored under `~/.strata/` (`0600` permissions on ETS & JSON f
 
 Additional env flags: `STRATA_TUI=false` (disable TUI), `STRATA_CHECK_UPDATES=false` (skip startup update check), `STRATA_UPDATE_REPO` (override GitHub repo slug), and `STRATA_KEYBOARD_ENHANCEMENT=true` (enable Kitty keyboard protocol; off by default so macOS IMEs work cleanly).
 
+## 🔒 Security & Connection Options
+
+- **SSL / TLS (`ssl_mode`, `cacertfile`)**: Choose `disable`, `require` (encrypted, no CA check — e.g. self-signed dev DBs), `verify_ca`, or `verify_full` (default for legacy `ssl: true` profiles). Custom CA bundles can be set via `cacertfile` (supports `${VAR}` env placeholders).
+- **SSH Tunnels**: Supports `~/.ssh/config` profiles, manual SSH credentials (including `passphrase` for encrypted private keys), automatic `SSH_AUTH_SOCK` agent fallback, and optional `strict_host_key: true` (`~/.ssh/known_hosts` verification; defaults to `false` for zero-friction first connects).
+- **Query Timeouts (`query_timeout`)**: Configure per-profile timeout in milliseconds under profile `options` (default `30000` ms). Advanced `options` keys (`ssl_opts`, `timeout`, `query_timeout`, `connect_timeout`, `idle_interval`, `pool_size`) are preserved when editing profiles in the UI.
+- **Credential Hygiene**: Profile files under `~/.strata/` and `~/.config/strata/` use `0600` file permissions and `0700` directory permissions, though passwords are stored plaintext unless referenced via `${ENV_VAR}` placeholders — **use `${VAR}` for production credentials**.
+
+## 🧪 Live Integration Tests
+
+Unit tests run offline by default (`mix test`). To run live integration tests against PostgreSQL 16, MySQL 8.4, and OpenSSH:
+
+```bash
+docker compose -f docker-compose.test.yml up -d --wait
+mix test --include integration
+docker compose -f docker-compose.test.yml down
+```
+
 ## 📄 License
 
 Distributed under the **MIT License**.

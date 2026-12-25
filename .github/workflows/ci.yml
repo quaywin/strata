@@ -28,12 +28,6 @@ jobs:
       - name: Check formatting
         run: mix format --check-formatted
 
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          cache: false
-
       - name: Cache Mix dependencies
         id: cache-deps
         uses: actions/cache@v4
@@ -46,13 +40,10 @@ jobs:
           restore-keys: |
             ci-test-deps-${{ runner.os }}-1.20.4-28.5-
 
-      - name: Cache Mix build & Rust crates
+      - name: Cache Mix build
         uses: actions/cache@v4
         with:
-          path: |
-            _build/test
-            ~/.cargo/registry
-            ~/.cargo/git
+          path: _build/test
           key: ci-test-build-${{ runner.os }}-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
           restore-keys: |
             ci-test-build-${{ runner.os }}-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-

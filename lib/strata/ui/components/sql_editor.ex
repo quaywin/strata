@@ -145,12 +145,17 @@ defmodule Strata.UI.Components.SQLEditor do
               )
 
             table_cols = Strata.DataStore.cached_columns(Map.get(active_tab, :profile_id))
+            terminal? = Map.get(app, :terminal, false) == true
 
             diags =
-              SQLLinter.check(new_content,
-                sidebar_nodes: app.sidebar.nodes,
-                table_columns: table_cols
-              )
+              if terminal? do
+                Map.get(active_tab, :diagnostics, [])
+              else
+                SQLLinter.check(new_content,
+                  sidebar_nodes: app.sidebar.nodes,
+                  table_columns: table_cols
+                )
+              end
 
             new_comp = %{active?: false, suggestions: [], selected_index: 0, prefix: ""}
 
@@ -160,7 +165,9 @@ defmodule Strata.UI.Components.SQLEditor do
               |> Map.put(:completion, new_comp)
               |> Map.put(:diagnostics, diags)
 
-            ensure_cursor_visible(app, updated_tab, editor_area)
+            next_app = ensure_cursor_visible(app, updated_tab, editor_area)
+            if terminal?, do: schedule_debounced_lint(next_app, active_tab.id)
+            next_app
           else
             update_active_tab_completion(app, active_tab, %{comp | active?: false})
           end
@@ -232,7 +239,7 @@ defmodule Strata.UI.Components.SQLEditor do
           new_comp =
             if editing_key? do
               {prefix, _start_c} = SQLCompleter.extract_prefix(new_content, new_cursor)
-              {_stmt, before_cur} = SQLCompleter.statement_at_cursor(new_content, new_cursor)
+              {stmt_sql, before_cur} = SQLCompleter.statement_at_cursor(new_content, new_cursor)
               clause = SQLCompleter.suggest_type(before_cur, prefix)
 
               trigger_char =
@@ -253,6 +260,8 @@ defmodule Strata.UI.Components.SQLEditor do
                   table_columns: table_cols,
                   sql: new_content,
                   cursor: new_cursor,
+                  stmt_sql: stmt_sql,
+                  before_cursor: before_cur,
                   allow_empty_prefix: allow_empty?
                 )
 
@@ -299,13 +308,7 @@ defmodule Strata.UI.Components.SQLEditor do
           next_app = ensure_cursor_visible(app, updated_tab, editor_area)
 
           if editing_key? and terminal? do
-            ed_ver =
-              case Enum.find(next_app.tabs, &(&1.id == active_tab.id)) do
-                %{editor_version: ev} -> ev
-                _ -> 0
-              end
-
-            Process.send_after(self(), {:debounced_sql_lint, active_tab.id, ed_ver}, 120)
+            schedule_debounced_lint(next_app, active_tab.id)
           end
 
           next_app
@@ -313,6 +316,16 @@ defmodule Strata.UI.Components.SQLEditor do
     else
       app
     end
+  end
+
+  defp schedule_debounced_lint(app, tab_id) do
+    ed_ver =
+      case Enum.find(app.tabs, &(&1.id == tab_id)) do
+        %{editor_version: ev} -> ev
+        _ -> 0
+      end
+
+    Process.send_after(self(), {:debounced_sql_lint, tab_id, ed_ver}, 120)
   end
 
   @max_undo_entries 50

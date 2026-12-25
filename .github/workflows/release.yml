@@ -8,9 +8,32 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  format:
+    name: Check Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.20.4"
+          otp-version: "28.5"
+
+      - name: Check formatting
+        run: mix format --check-formatted
+
   test:
-    name: Format, Compile & Test
+    name: Compile & Test
+    needs: format
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -44,15 +67,6 @@ jobs:
             echo "STRATA_VERSION=$RESOLVED" >> "$GITHUB_ENV"
           fi
 
-      - name: Check formatting
-        run: mix format --check-formatted
-
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          cache: false
-
       - name: Cache Mix dependencies
         id: cache-deps
         uses: actions/cache@v4
@@ -65,13 +79,10 @@ jobs:
           restore-keys: |
             ci-test-deps-${{ runner.os }}-1.20.4-28.5-
 
-      - name: Cache Mix build & Rust crates
+      - name: Cache Mix build
         uses: actions/cache@v4
         with:
-          path: |
-            _build/test
-            ~/.cargo/registry
-            ~/.cargo/git
+          path: _build/test
           key: ci-test-build-${{ runner.os }}-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
           restore-keys: |
             ci-test-build-${{ runner.os }}-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-
@@ -93,20 +104,22 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    needs: format
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 10
     strategy:
       matrix:
         include:
           - target: linux_x86_64
             os: ubuntu-latest
-            rust_target: x86_64-unknown-linux-musl
             target_arch: x86_64
             target_os: linux
             target_abi: musl
           - target: macos_aarch64
-            os: macos-15
-            rust_target: aarch64-apple-darwin
+            os: ubuntu-latest
+            target_arch: aarch64
+            target_os: apple
+            target_abi: darwin
 
     steps:
       - name: Checkout code
@@ -125,13 +138,6 @@ jobs:
         with:
           version: "0.15.2"
 
-      - name: Set up Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          target: ${{ matrix.rust_target }}
-          cache: false
-
       - name: Cache Mix prod dependencies
         id: cache-deps
         uses: actions/cache@v4
@@ -140,46 +146,40 @@ jobs:
             deps
             ~/.hex
             ~/.mix/archives
-          key: ${{ matrix.target }}-prod-deps-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}
+          key: ${{ matrix.target }}-${{ runner.os }}-prod-deps-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ matrix.target }}-prod-deps-1.20.4-28.5-
+            ${{ matrix.target }}-${{ runner.os }}-prod-deps-1.20.4-28.5-
 
-      - name: Cache Mix prod build & Rust crates
+      - name: Cache Mix prod build
         uses: actions/cache@v4
         with:
-          path: |
-            _build/prod
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ matrix.target }}-prod-build-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
+          path: _build/prod
+          key: ${{ matrix.target }}-${{ runner.os }}-prod-build-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-${{ github.sha }}
           restore-keys: |
-            ${{ matrix.target }}-prod-build-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-
-            ${{ matrix.target }}-prod-build-1.20.4-28.5-
+            ${{ matrix.target }}-${{ runner.os }}-prod-build-1.20.4-28.5-${{ hashFiles('**/mix.lock') }}-
+            ${{ matrix.target }}-${{ runner.os }}-prod-build-1.20.4-28.5-
 
       - name: Cache Burrito downloads
         uses: actions/cache@v4
         with:
           path: ~/.cache/burrito
-          key: ${{ matrix.target }}-burrito-${{ hashFiles('**/mix.lock') }}
+          key: ${{ matrix.target }}-${{ runner.os }}-burrito-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ matrix.target }}-burrito-
+            ${{ matrix.target }}-${{ runner.os }}-burrito-
 
       - name: Install system dependencies (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          if ! command -v xz >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1 || ! command -v musl-gcc >/dev/null 2>&1; then
-            sudo apt-get update -y
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xz-utils p7zip-full musl-tools
+          PKGS=""
+          command -v xz >/dev/null 2>&1 || PKGS="$PKGS xz-utils"
+          command -v 7z >/dev/null 2>&1 || PKGS="$PKGS p7zip-full"
+          if [ "${{ matrix.target }}" = "linux_x86_64" ] && ! command -v musl-gcc >/dev/null 2>&1; then
+            PKGS="$PKGS musl-tools"
           fi
-
-      - name: Install system dependencies (macOS)
-        if: startsWith(matrix.os, 'macos-')
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: |
-          command -v 7z >/dev/null 2>&1 || brew install p7zip
+          if [ -n "$PKGS" ]; then
+            sudo apt-get update -y
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PKGS
+          fi
 
       - name: Install Hex & Rebar dependencies
         env:
@@ -191,6 +191,44 @@ jobs:
           if [ "${{ steps.cache-deps.outputs.cache-hit }}" != "true" ]; then
             mix deps.get --only prod
           fi
+
+      - name: Prepare macOS cross-compile NIFs
+        if: matrix.target == 'macos_aarch64' && matrix.os == 'ubuntu-latest'
+        env:
+          MIX_ENV: prod
+        run: |
+          # Work around rustler_precompiled 0.10.1 retaining the Linux host's :abi ("gnu")
+          # when overriding TARGET_* for Darwin, which would produce "aarch64-apple-darwin-gnu".
+          CHANGED=$(elixir -e '
+            path = "deps/rustler_precompiled/lib/rustler_precompiled.ex"
+            src = File.read!(path)
+            old = """
+                  target_system.os =~ "darwin" ->
+                    arch = with "arm" <- target_system.arch, do: "aarch64"
+
+                    %{target_system | arch: arch, os: "darwin"}
+            """
+            new = """
+                  target_system.os =~ "darwin" ->
+                    arch = with "arm" <- target_system.arch, do: "aarch64"
+
+                    %{target_system | arch: arch, os: "darwin"} |> Map.delete(:abi)
+            """
+            cond do
+              String.contains?(src, new) ->
+                IO.write("false")
+              String.contains?(src, old) ->
+                File.write!(path, String.replace(src, old, new, global: false))
+                IO.write("true")
+              true ->
+                raise "Unexpected rustler_precompiled.ex content; please review Darwin cross-compile step"
+            end
+          ')
+          if [ "$CHANGED" = "true" ]; then
+            mix deps.compile rustler_precompiled --force
+          fi
+          TARGET_ARCH=aarch64 TARGET_VENDOR=apple TARGET_OS=darwin mix deps.compile ex_ratatui --force
+          TARGET_ARCH=aarch64 TARGET_OS=apple TARGET_ABI=darwin mix deps.compile exqlite --force
 
       - name: Resolve release SemVer
         run: |
@@ -212,6 +250,7 @@ jobs:
         env:
           MIX_ENV: prod
           BURRITO_TARGET: ${{ matrix.target }}
+          XZ_OPT: "-T0 --block-size=8MiB"
         run: |
           if [ -n "${{ matrix.target_arch }}" ]; then
             export TARGET_ARCH="${{ matrix.target_arch }}"
@@ -227,8 +266,27 @@ jobs:
       - name: Verify release binary
         run: |
           ls -la burrito_out/
-          ./burrito_out/strata_${{ matrix.target }} --version
-          ./burrito_out/strata_${{ matrix.target }} --help
+          BIN="burrito_out/strata_${{ matrix.target }}"
+          test -s "$BIN"
+          file "$BIN" || true
+          if [ "${{ matrix.target }}" = "macos_aarch64" ]; then
+            elixir -e '
+              path = System.fetch_env!("BIN")
+              <<header::binary-size(8), _::binary>> = File.read!(path)
+              case header do
+                <<0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01>> ->
+                  IO.puts("Verified Mach-O 64-bit arm64 header for #{path}")
+
+                other ->
+                  raise("Expected Mach-O 64-bit arm64 binary, got header #{Base.encode16(other)}")
+              end
+            '
+          else
+            "./$BIN" --version
+            "./$BIN" --help
+          fi
+        env:
+          BIN: burrito_out/strata_${{ matrix.target }}
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4

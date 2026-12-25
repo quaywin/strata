@@ -370,6 +370,33 @@ defmodule Strata.UI.Components.DataGridTest do
 
       assert exported.status_message =~ "Exported 220 rows"
       assert File.read!(export_path) |> String.split("\n", trim: true) |> length() == 221
+
+      # In terminal mode, export runs off the UI process via TaskRunner
+      async_path =
+        Path.join(
+          System.tmp_dir!(),
+          "strata_async_export_#{System.unique_integer([:positive])}.csv"
+        )
+
+      on_exit(fn -> File.rm(async_path) end)
+      terminal_app = %{app | terminal: true}
+
+      started =
+        Strata.UI.Handlers.GridEditing.export_grid_data(
+          terminal_app,
+          %{modal | file_path: async_path},
+          :csv,
+          async_path,
+          :all
+        )
+
+      assert started.status_message =~ "Exporting 220 rows"
+      assert_receive {:export_completed, :csv, ^async_path, {:ok, 220, partial_note}} = msg, 2000
+      assert partial_note =~ "loaded rows only"
+      {:noreply, finished} = Strata.UI.App.handle_info(msg, started)
+      assert finished.status_message =~ "Exported 220 rows"
+      assert finished.status_message =~ "loaded rows only"
+      assert File.read!(async_path) |> String.split("\n", trim: true) |> length() == 221
     end
 
     test "FilterDropdown handles raw Space (\" \") to select when search is empty and search when non-empty" do

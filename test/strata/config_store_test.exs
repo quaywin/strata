@@ -122,10 +122,40 @@ defmodule Strata.ConfigStoreTest do
       ConfigStore.profile_from_map(%{
         "id" => "x",
         "driver" => "postgres",
-        "options" => %{"ssl" => true, "arbitrary_evil_key_xyz" => 1}
+        "options" => %{
+          "ssl" => true,
+          "idle_interval" => 30_000,
+          "arbitrary_evil_key_xyz" => 1
+        }
       })
 
-    assert parsed.options == %{ssl: true}
+    assert parsed.options == %{ssl: true, idle_interval: 30_000}
+
+    # ConfigStore enforces 0o700 permissions on strata/ config fallback directory
+    strata_dir = Path.join(tmp_dir, "strata")
+    strata_cfg = Path.join(strata_dir, "config.db")
+    strata_json = Path.join(strata_dir, "profiles.json")
+    dir_store = :"test_cfg_dir_perm_#{System.unique_integer([:positive])}"
+
+    {:ok, dir_pid} =
+      ConfigStore.start_link(name: dir_store, config_path: strata_cfg, json_path: strata_json)
+
+    on_exit(fn -> if Process.alive?(dir_pid), do: GenServer.stop(dir_pid) end)
+    assert :ok = ConfigStore.put_profile(dir_store, conn_prof)
+    {:ok, stat} = File.stat(strata_dir)
+    assert Bitwise.band(stat.mode, 0o777) == 0o700
+
+    # Non-JSON tuple values inside ssl_opts must not crash JSON fallback encoding
+    ssl_prof = %{
+      conn_prof
+      | id: "conn_ssl_opts",
+        options: %{ssl: true, ssl_opts: [verify: :verify_none], pool_size: 3}
+    }
+
+    assert {:ok, encoded} = Jason.encode(ConfigStore.profile_to_map(ssl_prof))
+    decoded = Jason.decode!(encoded)
+    assert decoded["options"] == %{"pool_size" => 3, "ssl" => true}
+    assert :ok = ConfigStore.put_profile(dir_store, ssl_prof)
 
     # Inline manual SSH config round-trips cleanly through profile_to_map / profile_from_map
     manual_prof = %ConnectionProfile{
@@ -142,12 +172,22 @@ defmodule Strata.ConfigStoreTest do
         port: 2222,
         username: "ops",
         password: "secret",
-        identity_file: "~/.ssh/id_ed25519"
+        identity_file: "~/.ssh/id_ed25519",
+        passphrase: "kp",
+        strict_host_key: true
+      },
+      options: %{
+        ssl: true,
+        ssl_mode: :verify_ca,
+        cacertfile: "/etc/ssl/custom-ca.pem",
+        query_timeout: 60_000,
+        strict_host_key: true
       }
     }
 
     roundtrip = manual_prof |> ConfigStore.profile_to_map() |> ConfigStore.profile_from_map()
     assert roundtrip.ssh == manual_prof.ssh
+    assert roundtrip.options == manual_prof.options
     assert roundtrip.ssh_profile_id == nil
     assert roundtrip.auto_connect == false
 

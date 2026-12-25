@@ -29,7 +29,8 @@ defmodule Strata.UI.Handlers.FilterQuery do
     old_grid = (target_tab && target_tab.datagrid_state) || state.datagrid_state
 
     case result do
-      {:ok, %{columns: cols, rows: rows}} ->
+      {:ok, %{columns: cols, rows: rows} = res_map} ->
+        has_more? = Map.get(res_map, :has_more, false)
         existing_total = old_grid && old_grid.total_db_rows
 
         {existing_pks, existing_fks} =
@@ -43,7 +44,8 @@ defmodule Strata.UI.Handlers.FilterQuery do
 
         grid =
           DataGrid.new(cols, rows,
-            has_more: false,
+            batch_size: 100,
+            has_more: has_more?,
             loading_more: false,
             total_db_rows: existing_total,
             primary_keys: existing_pks,
@@ -57,11 +59,13 @@ defmodule Strata.UI.Handlers.FilterQuery do
 
         if is_nil(grid.ets_tab_id), do: Strata.DataStore.delete_tab_grid(tab_id)
 
+        more_suffix = if has_more?, do: "+", else: ""
+
         state
         |> StateHelpers.update_tab_by_id(tab_id, fn tab -> %{tab | datagrid_state: grid} end)
         |> Map.put(
           :status_message,
-          "Filter applied (#{length(rows)} rows): #{where_clause} #{order_by_clause}"
+          "Filter applied (#{length(rows)}#{more_suffix} rows): #{where_clause} #{order_by_clause}"
         )
 
       {:error, reason} ->
@@ -127,6 +131,47 @@ defmodule Strata.UI.Handlers.FilterQuery do
     end
   end
 
+  @doc """
+  Executes a single paginated filtered `SELECT` using `QueryBuilder.build_filter_select/5`
+  and `limit + 1` overfetch so `has_more` is accurate regardless of whether `params` is empty
+  (e.g. `IS NULL` / `IS NOT NULL` filters).
+  """
+  @spec execute_filter_page(
+          Strata.ConnectionProfile.t(),
+          String.t() | nil,
+          String.t(),
+          [String.t()],
+          map(),
+          keyword()
+        ) ::
+          {:ok, %{columns: [String.t()], rows: [list()], has_more: boolean()}} | {:error, term()}
+  def execute_filter_page(profile, schema, table_name, columns, filter_spec, opts \\ []) do
+    batch_size = Keyword.get(opts, :batch_size, 100)
+    offset = Keyword.get(opts, :offset, 0)
+    order_by = Keyword.get(opts, :order_by)
+    sample_row = Keyword.get(opts, :sample_row, [])
+    qualified = Sidebar.qualify_table(profile.driver, table_name, schema)
+    col_types = Strata.QueryBuilder.column_type_map(profile.id, schema, table_name)
+
+    with {:ok, {sql, params}} <-
+           Strata.QueryBuilder.build_filter_select(
+             profile.driver,
+             qualified,
+             columns,
+             filter_spec,
+             order_by: order_by,
+             limit: batch_size + 1,
+             offset: offset,
+             sample_row: sample_row,
+             column_types: col_types
+           ),
+         {:ok, %{columns: cols, rows: rows}} <-
+           Strata.ConnectionWorker.execute_query_for_profile(profile, sql, params) do
+      has_more? = length(rows) > batch_size
+      {:ok, %{columns: cols, rows: Enum.take(rows, batch_size), has_more: has_more?}}
+    end
+  end
+
   @doc "Executes a filtered SELECT asynchronously for `tab_id` and `filter_spec`."
   def run_filter_query(
         app,
@@ -139,29 +184,21 @@ defmodule Strata.UI.Handlers.FilterQuery do
         sort_by,
         filter_spec
       ) do
-    qualified = Sidebar.qualify_table(profile.driver, table_name, schema)
+    caller = self()
 
-    case Strata.QueryBuilder.build_filter_select(
-           profile.driver,
-           qualified,
-           columns,
-           filter_spec,
-           order_by: sort_by,
-           sample_row: sample_row
-         ) do
-      {:ok, {sql, params}} ->
-        caller = self()
+    Strata.TaskRunner.start(fn ->
+      res =
+        execute_filter_page(profile, schema, table_name, columns, filter_spec,
+          batch_size: 100,
+          offset: 0,
+          order_by: sort_by,
+          sample_row: sample_row
+        )
 
-        Strata.TaskRunner.start(fn ->
-          res = Strata.ConnectionWorker.execute_query_for_profile(profile, sql, params)
-          send(caller, {:filter_query_finished, tab_id, filter_spec.summary, "", res})
-        end)
+      send(caller, {:filter_query_finished, tab_id, filter_spec.summary, "", res})
+    end)
 
-        %{app | status_message: "⏳ Filtering: #{filter_spec.summary}..."}
-
-      {:error, reason} ->
-        %{app | status_message: "❌ Filter error: #{Strata.Formatter.format_error(reason)}"}
-    end
+    %{app | status_message: "⏳ Filtering: #{filter_spec.summary}..."}
   end
 
   defp do_apply_smart_filter(%{filter_bar: fb} = app, grid) do

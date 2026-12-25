@@ -29,10 +29,15 @@ defmodule Strata.Core.QueryService do
       start_ms = System.monotonic_time(:millisecond)
 
       res =
-        if paginate? and params == [] do
-          execute_paginated(profile, sql, batch_size)
-        else
-          ConnectionWorker.execute_query_for_profile(profile, sql, params)
+        cond do
+          paginate? and params == [] ->
+            execute_paginated(profile, sql, batch_size)
+
+          params == [] ->
+            execute_statements(profile, sql)
+
+          true ->
+            ConnectionWorker.execute_query_for_profile(profile, sql, params)
         end
 
       elapsed_ms = max(1, System.monotonic_time(:millisecond) - start_ms)
@@ -40,21 +45,27 @@ defmodule Strata.Core.QueryService do
       case res do
         {:ok, %{columns: cols, rows: rows} = result_map} ->
           has_more? = Map.get(result_map, :has_more, false)
+          num_rows = Map.get(result_map, :num_rows)
+          row_count = if cols == [] and is_integer(num_rows), do: num_rows, else: length(rows)
 
           if is_binary(tab_id) and DataStore.available?() do
             DataStore.put_tab_grid(tab_id, cols, rows)
           end
 
-          maybe_record_history(profile, sql, elapsed_ms, :ok, length(rows))
+          maybe_record_history(profile, sql, elapsed_ms, :ok, row_count)
 
-          {:ok,
-           %{
-             columns: cols,
-             rows: rows,
-             has_more: has_more?,
-             row_count: length(rows),
-             elapsed_ms: elapsed_ms
-           }}
+          payload = %{
+            columns: cols,
+            rows: rows,
+            has_more: has_more?,
+            row_count: row_count,
+            elapsed_ms: elapsed_ms
+          }
+
+          payload =
+            if is_integer(num_rows), do: Map.put(payload, :num_rows, num_rows), else: payload
+
+          {:ok, payload}
 
         {:error, reason} = err ->
           maybe_record_history(profile, sql, elapsed_ms, {:error, reason}, 0)
@@ -270,11 +281,22 @@ defmodule Strata.Core.QueryService do
 
   @doc """
   Executes `sql` on `profile` with safe `SELECT` pagination wrapping when possible, returning
-  `{:ok, %{columns: cols, rows: rows, has_more: boolean()}}` (or passing non-SELECT statements through).
+  `{:ok, %{columns: cols, rows: rows, has_more: boolean()}}` (or executing multi-statement scripts sequentially).
+  Avoids silently re-running unbounded queries when derived-table wrapping fails due to duplicate columns.
   """
   @spec execute_paginated(ConnectionProfile.t(), String.t(), pos_integer()) ::
           {:ok, map()} | {:error, term()}
   def execute_paginated(%ConnectionProfile{} = profile, sql, batch_size \\ 100) do
+    stmts = SafeMode.scan_statements(sql)
+
+    if length(stmts) > 1 do
+      execute_multi_statements(profile, stmts, paginate_limit: batch_size)
+    else
+      execute_single_paginated(profile, sql, batch_size)
+    end
+  end
+
+  defp execute_single_paginated(profile, sql, batch_size) do
     case QueryBuilder.paginate_select_query(sql, batch_size, 0) do
       {:paginated, wrapped_sql, limit} ->
         case ConnectionWorker.execute_query_for_profile(profile, wrapped_sql, []) do
@@ -282,13 +304,99 @@ defmodule Strata.Core.QueryService do
             has_more? = length(rows) > limit
             {:ok, %{columns: cols, rows: Enum.take(rows, limit), has_more: has_more?}}
 
-          {:error, _wrapped_err} ->
-            ConnectionWorker.execute_query_for_profile(profile, sql, [])
+          {:error, wrapped_err} ->
+            handle_pagination_error(profile, sql, wrapped_err)
         end
 
       :passthrough ->
         ConnectionWorker.execute_query_for_profile(profile, sql, [])
     end
+  end
+
+  defp handle_pagination_error(profile, sql, wrapped_err) do
+    msg = wrapped_err |> Strata.Formatter.format_error() |> String.downcase()
+
+    cond do
+      String.contains?(msg, [
+        "specified more than once",
+        "duplicate column",
+        "ambiguous column"
+      ]) ->
+        {:error,
+         "Cannot paginate query with duplicate column names — alias duplicate columns (e.g. SELECT u.id AS user_id, o.id AS order_id) or add an explicit LIMIT."}
+
+      ConnectionWorker.connection_error?(wrapped_err) or
+        wrapped_err in [:timeout, :query_canceled] or
+          String.contains?(msg, [
+            "timeout",
+            "timed out",
+            "canceled",
+            "cancelled",
+            "permission denied"
+          ]) ->
+        {:error, wrapped_err}
+
+      String.contains?(msg, [
+        "_strata_page",
+        "data-modifying",
+        "cannot be used in subquery",
+        "returning"
+      ]) ->
+        ConnectionWorker.execute_query_for_profile(profile, sql, [])
+
+      true ->
+        {:error, wrapped_err}
+    end
+  end
+
+  defp execute_statements(profile, sql) do
+    stmts = SafeMode.scan_statements(sql)
+
+    if length(stmts) > 1 do
+      execute_multi_statements(profile, stmts)
+    else
+      ConnectionWorker.execute_query_for_profile(profile, sql, [])
+    end
+  end
+
+  defp execute_multi_statements(profile, stmts, opts \\ []) do
+    total = length(stmts)
+    paginate_limit = Keyword.get(opts, :paginate_limit)
+
+    stmts
+    |> Enum.with_index(1)
+    |> Enum.reduce_while({:ok, %{columns: [], rows: [], num_rows: 0}}, fn {stmt, idx},
+                                                                          {:ok, last_res} ->
+      query_res =
+        if idx == total and is_integer(paginate_limit) do
+          execute_single_paginated(profile, stmt, paginate_limit)
+        else
+          ConnectionWorker.execute_query_for_profile(profile, stmt, [])
+        end
+
+      case query_res do
+        {:ok, %{columns: cols} = res} ->
+          next_res =
+            if cols == [] do
+              prev_n = Map.get(last_res, :num_rows, 0)
+              curr_n = Map.get(res, :num_rows, 0)
+
+              if Map.get(last_res, :columns, []) == [] do
+                %{columns: [], rows: [], num_rows: prev_n + curr_n}
+              else
+                last_res
+              end
+            else
+              res
+            end
+
+          {:cont, {:ok, next_res}}
+
+        {:error, reason} ->
+          msg = Strata.Formatter.format_error(reason)
+          {:halt, {:error, "Statement #{idx}/#{total} failed: #{msg}"}}
+      end
+    end)
   end
 
   defp maybe_record_history(profile, sql, elapsed_ms, status, row_count) do

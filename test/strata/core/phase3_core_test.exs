@@ -71,6 +71,33 @@ defmodule Strata.Core.Phase3CoreTest do
 
       assert SafeMode.classify_sql("SELECT 'it''s; DELETE FROM users' AS txt").read_only?
       assert SafeMode.classify_sql(~s(SELECT "delete" FROM audit_log)).read_only?
+
+      # MySQL backtick identifiers must not trigger false DDL warnings or split statements
+      bt = SafeMode.classify_sql("SELECT `drop`, `a;b` FROM t")
+      assert bt.read_only?
+      refute bt.destructive?
+      assert length(SafeMode.scan_statements("SELECT `a;b` FROM t")) == 1
+
+      # EXPLAIN ANALYZE on non-read-only SQL must be blocked in read-only mode
+      assert SafeMode.classify_sql("EXPLAIN DELETE FROM users WHERE id = 1").read_only?
+      exp_del = SafeMode.classify_sql("EXPLAIN ANALYZE DELETE FROM users")
+      refute exp_del.read_only?
+      assert exp_del.destructive?
+      exp_pg = SafeMode.classify_sql("EXPLAIN (ANALYZE, BUFFERS) UPDATE users SET a = 1")
+      refute exp_pg.read_only?
+
+      # Mutating SQLite PRAGMAs must not pass as read-only
+      refute SafeMode.classify_sql("PRAGMA foreign_keys = OFF").read_only?
+      refute SafeMode.classify_sql("PRAGMA wal_checkpoint(FULL)").read_only?
+      assert SafeMode.classify_sql("PRAGMA table_info('users')").read_only?
+      assert SafeMode.classify_sql("PRAGMA foreign_key_list(orders)").read_only?
+
+      # Qualified and quoted CTE UPDATE targets must be caught
+      refute SafeMode.classify_sql("WITH x AS (SELECT 1) UPDATE public.users SET a = 1").read_only?
+
+      refute SafeMode.classify_sql(~s|WITH x AS (SELECT 1) UPDATE "public"."users" SET a = 1|).read_only?
+
+      refute SafeMode.classify_sql("WITH x AS (SELECT 1) UPDATE `app`.`users` SET a = 1").read_only?
     end
 
     test "enforces :unrestricted, :confirm_writes, :read_only, and force_read_only" do
@@ -174,6 +201,33 @@ defmodule Strata.Core.Phase3CoreTest do
 
       assert {:error, {:safe_mode_blocked, _}} =
                QueryService.fan_out([prof_a, prof_b], "DELETE FROM orders")
+
+      # Multi-statement sequential script returns final SELECT result and reports failing index
+      {:ok, multi} =
+        QueryService.execute_paginated(
+          prof_a,
+          "INSERT INTO orders (region, total) VALUES ('us', 300); SELECT COUNT(*) AS cnt FROM orders;"
+        )
+
+      assert multi.columns == ["cnt"]
+      assert multi.rows == [[2]]
+
+      # Trailing SELECT in multi-statement scripts is paginated when using execute_paginated/3
+      {:ok, paged_multi} =
+        QueryService.execute_paginated(
+          prof_a,
+          "INSERT INTO orders (region, total) VALUES ('na', 400); SELECT region, total FROM orders;",
+          1
+        )
+
+      assert paged_multi.columns == ["region", "total"]
+      assert length(paged_multi.rows) == 1
+      assert paged_multi.has_more == true
+
+      assert {:error, err_msg} =
+               QueryService.execute_paginated(prof_a, "SELECT 1; SELECT * FROM nope_missing;")
+
+      assert err_msg =~ "Statement 2/2 failed"
     end
   end
 

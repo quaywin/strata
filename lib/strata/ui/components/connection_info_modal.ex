@@ -200,14 +200,14 @@ defmodule Strata.UI.Components.ConnectionInfoModal do
 
     {status_text, status_fg} = format_status_display(modal)
 
-    ssl_on? = get_in(profile.options || %{}, [:ssl]) == true
+    ssl_mode = Strata.Adapter.effective_ssl_mode(profile.options || %{})
     safe_label = profile |> SafeMode.mode() |> SafeMode.label()
 
     security_text =
       if driver == :sqlite do
         "Safe Mode: #{safe_label}"
       else
-        ssl_text = if ssl_on?, do: "Enabled", else: "Disabled"
+        ssl_text = Strata.Adapter.ssl_mode_label(ssl_mode)
         "SSL: #{ssl_text}  ·  Safe Mode: #{safe_label}"
       end
 

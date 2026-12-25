@@ -212,7 +212,8 @@ defmodule Strata.SchemaInspectorTest do
         {:postgres,
          fn sql, params ->
            cond do
-             String.contains?(sql, "FROM information_schema.columns c") and
+             String.contains?(sql, "pg_catalog.pg_attrdef") and
+               String.contains?(sql, "cl.relkind IN ('r', 'p', 'v', 'm')") and
                  String.contains?(sql, "$1") ->
                assert params == ["app", "orders"]
 

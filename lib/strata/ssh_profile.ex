@@ -7,7 +7,8 @@ defmodule Strata.SSHProfile do
           username: String.t() | nil,
           password: String.t() | nil,
           identity_file: String.t() | nil,
-          passphrase: String.t() | nil
+          passphrase: String.t() | nil,
+          strict_host_key: boolean()
         }
 
   defstruct [
@@ -18,6 +19,7 @@ defmodule Strata.SSHProfile do
     username: nil,
     password: nil,
     identity_file: nil,
-    passphrase: nil
+    passphrase: nil,
+    strict_host_key: false
   ]
 end

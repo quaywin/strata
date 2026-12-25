@@ -12,12 +12,17 @@ defmodule Strata.ConfigStore do
   @env Application.compile_env(:strata, :env, :prod)
   @allowed_option_keys %{
     "ssl" => :ssl,
+    "ssl_mode" => :ssl_mode,
+    "cacertfile" => :cacertfile,
     "ssl_opts" => :ssl_opts,
     "timeout" => :timeout,
+    "query_timeout" => :query_timeout,
     "connect_timeout" => :connect_timeout,
+    "idle_interval" => :idle_interval,
     "pool_size" => :pool_size,
     "safety_mode" => :safety_mode,
-    "environment" => :environment
+    "environment" => :environment,
+    "strict_host_key" => :strict_host_key
   }
 
   # Client API
@@ -254,6 +259,10 @@ defmodule Strata.ConfigStore do
     dir = Path.dirname(json_path)
     File.mkdir_p!(dir)
 
+    if Path.basename(dir) in ["strata", ".strata"] do
+      _ = File.chmod(dir, 0o700)
+    end
+
     profiles =
       :ets.match_object(tab, {{:profile, :_}, :_})
       |> Enum.map(fn {_, p} -> p end)
@@ -268,11 +277,14 @@ defmodule Strata.ConfigStore do
         File.rename!(tmp_json, json_path)
         _ = File.chmod(json_path, 0o600)
 
-      _ ->
+      {:error, reason} ->
+        Logger.warning("Failed to encode JSON profile backup #{json_path}: #{inspect(reason)}")
         :error
     end
   rescue
-    _ -> :error
+    e ->
+      Logger.warning("Failed to write JSON profile backup #{json_path}: #{Exception.message(e)}")
+      :error
   end
 
   def profile_to_map(%ConnectionProfile{} = p) do
@@ -327,13 +339,26 @@ defmodule Strata.ConfigStore do
   defp ssh_to_map(nil), do: nil
 
   defp ssh_to_map(ssh) when is_map(ssh) do
-    %{
+    base = %{
       "host" => Map.get(ssh, :host) || Map.get(ssh, "host"),
       "port" => Map.get(ssh, :port) || Map.get(ssh, "port") || 22,
       "username" => Map.get(ssh, :username) || Map.get(ssh, "username"),
       "password" => Map.get(ssh, :password) || Map.get(ssh, "password"),
       "identity_file" => Map.get(ssh, :identity_file) || Map.get(ssh, "identity_file")
     }
+
+    passphrase = Map.get(ssh, :passphrase) || Map.get(ssh, "passphrase")
+    strict? = Map.get(ssh, :strict_host_key) == true or Map.get(ssh, "strict_host_key") == true
+
+    base
+    |> then(fn m ->
+      if is_binary(passphrase) and passphrase != "",
+        do: Map.put(m, "passphrase", passphrase),
+        else: m
+    end)
+    |> then(fn m ->
+      if strict?, do: Map.put(m, "strict_host_key", true), else: m
+    end)
   end
 
   defp ssh_from_map(nil), do: nil
@@ -342,13 +367,26 @@ defmodule Strata.ConfigStore do
     host = Map.get(ssh, "host") || Map.get(ssh, :host)
 
     if is_binary(host) and String.trim(host) != "" do
-      %{
+      base = %{
         host: String.trim(host),
         port: Map.get(ssh, "port") || Map.get(ssh, :port) || 22,
         username: Map.get(ssh, "username") || Map.get(ssh, :username) || "",
         password: Map.get(ssh, "password") || Map.get(ssh, :password) || "",
         identity_file: Map.get(ssh, "identity_file") || Map.get(ssh, :identity_file) || ""
       }
+
+      passphrase = Map.get(ssh, "passphrase") || Map.get(ssh, :passphrase)
+      strict? = Map.get(ssh, "strict_host_key") == true or Map.get(ssh, :strict_host_key) == true
+
+      base
+      |> then(fn m ->
+        if is_binary(passphrase) and passphrase != "",
+          do: Map.put(m, :passphrase, passphrase),
+          else: m
+      end)
+      |> then(fn m ->
+        if strict?, do: Map.put(m, :strict_host_key, true), else: m
+      end)
     else
       nil
     end
@@ -361,8 +399,20 @@ defmodule Strata.ConfigStore do
   defp default_port(_), do: 0
 
   defp stringify_keys(map) when is_map(map) do
-    Map.new(map, fn {k, v} -> {to_string(k), v} end)
+    Enum.reduce(map, %{}, fn {k, v}, acc ->
+      if json_safe?(v) do
+        Map.put(acc, to_string(k), v)
+      else
+        acc
+      end
+    end)
   end
+
+  defp json_safe?(v) when is_nil(v) or is_boolean(v) or is_number(v) or is_binary(v), do: true
+  defp json_safe?(v) when is_atom(v), do: true
+  defp json_safe?(v) when is_list(v), do: Enum.all?(v, &json_safe?/1)
+  defp json_safe?(v) when is_map(v), do: Enum.all?(v, fn {_k, val} -> json_safe?(val) end)
+  defp json_safe?(_), do: false
 
   defp symbolize_keys(map) when is_map(map) do
     Enum.reduce(map, %{}, fn {k, v}, acc ->
@@ -374,6 +424,9 @@ defmodule Strata.ConfigStore do
 
         {:ok, :environment} ->
           Map.put(acc, :environment, Strata.Core.ConnectionEnv.normalize(v))
+
+        {:ok, :ssl_mode} ->
+          Map.put(acc, :ssl_mode, Strata.Adapter.normalize_ssl_mode(v))
 
         {:ok, atom_key} ->
           Map.put(acc, atom_key, v)

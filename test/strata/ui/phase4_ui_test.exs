@@ -398,6 +398,90 @@ defmodule Strata.UI.Phase4UITest do
     assert coalesced_tab.watch_pending? == true
     assert coalesced_tab.watch_timer == fake_timer
 
+    # Watch preserves structured active_filter with bound params
+    prof = %ConnectionProfile{id: "p4_ui", name: "PG", driver: :postgres, database: "app"}
+
+    filtered_tab =
+      Map.put(watch_tab, :active_filter, %{
+        mode: :builder,
+        column: "val",
+        op: :>,
+        value: "5"
+      })
+
+    assert {w_sql, [5]} = Strata.UI.Handlers.Watch.build_watch_query(filtered_tab, prof, 100)
+    assert w_sql =~ ~s|WHERE "val" > $1|
+    assert w_sql =~ "LIMIT 101"
+
+    # FilterQuery.execute_filter_page enforces limit + 1 slicing even when params == [] (IS NULL)
+    tmp_db =
+      Path.join(System.tmp_dir!(), "strata_null_page_#{System.unique_integer([:positive])}.db")
+
+    on_exit(fn ->
+      _ = Strata.ConnectionSupervisor.stop_worker("sq_null_page")
+      File.rm(tmp_db)
+    end)
+
+    sq_prof = %ConnectionProfile{
+      id: "sq_null_page",
+      name: "SQ",
+      driver: :sqlite,
+      database: tmp_db
+    }
+
+    {:ok, _} =
+      Strata.ConnectionWorker.execute_query_for_profile(
+        sq_prof,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)"
+      )
+
+    Enum.each(1..4, fn i ->
+      {:ok, _} =
+        Strata.ConnectionWorker.execute_query_for_profile(
+          sq_prof,
+          "INSERT INTO items (id, note) VALUES (#{i}, NULL)"
+        )
+    end)
+
+    assert {:ok, %{rows: page_rows, has_more: true}} =
+             Strata.UI.Handlers.FilterQuery.execute_filter_page(
+               sq_prof,
+               "main",
+               "items",
+               ["id", "note"],
+               %{mode: :builder, column: "note", op: :is_null, value: ""},
+               batch_size: 2,
+               offset: 0
+             )
+
+    assert length(page_rows) == 2
+
+    # Cancelled query_request_id ignores late :sql_query_finished completions
+    cancelled_tab = %{
+      id: "cq1",
+      name: "Query",
+      kind: :query,
+      query_request_id: :cancelled,
+      query_running?: false,
+      datagrid_state: DataGrid.new(["status"], [["cancelled"]])
+    }
+
+    cq_app = App.new(tabs: [cancelled_tab], active_tab_id: "cq1", status_message: "Cancelled")
+
+    after_late =
+      Strata.UI.Handlers.QueryExec.handle_sql_query_finished(
+        cq_app,
+        999,
+        "cq1",
+        50,
+        prof,
+        false,
+        {:ok, %{columns: ["id"], rows: [[1]]}}
+      )
+
+    assert after_late.status_message == "Cancelled"
+    assert hd(after_late.tabs).datagrid_state.columns == ["status"]
+
     # Rescheduling tick while pending replaces timer cleanly
     ticked = Grid.handle_watch_tick(coalesced, "w_edge")
     ticked_tab = hd(ticked.tabs)

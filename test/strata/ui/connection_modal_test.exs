@@ -91,15 +91,27 @@ defmodule Strata.UI.Components.ConnectionModalTest do
       assert modal.driver == :postgres
     end
 
-    test "toggles ssl when ssl field is focused" do
+    test "cycles ssl_mode and exposes cacertfile when verifying certificates" do
       modal = ConnectionModal.new(ssl: false)
-      modal = %{modal | focused_field: :ssl}
+      assert modal.ssl_mode == :disable
+      refute :cacertfile in ConnectionModal.visible_fields(modal)
 
-      modal = ConnectionModal.handle_key(modal, :space)
-      assert modal.ssl == true
+      m1 = ConnectionModal.handle_key(%{modal | focused_field: :ssl_mode}, :space)
+      assert m1.ssl_mode == :require
+      assert m1.ssl == true
+      refute :cacertfile in ConnectionModal.visible_fields(m1)
 
-      modal = ConnectionModal.handle_key(modal, :space)
-      assert modal.ssl == false
+      m2 = ConnectionModal.handle_key(m1, :space)
+      assert m2.ssl_mode == :verify_ca
+      assert :cacertfile in ConnectionModal.visible_fields(m2)
+
+      m3 = ConnectionModal.handle_key(m2, :space)
+      assert m3.ssl_mode == :verify_full
+      assert :cacertfile in ConnectionModal.visible_fields(m3)
+
+      m4 = ConnectionModal.handle_key(m3, :space)
+      assert m4.ssl_mode == :disable
+      assert m4.ssl == false
     end
 
     test "appends characters to focused text field" do
@@ -261,6 +273,26 @@ defmodule Strata.UI.Components.ConnectionModalTest do
       assert uri_modal.password == "s3cret"
       assert uri_modal.database == "prod"
       assert uri_modal.ssl == true
+      assert uri_modal.ssl_mode == :require
+
+      maria_modal =
+        ConnectionModal.new()
+        |> ConnectionModal.apply_uri(
+          "mariadb://app:pw@db.host:3307/shop?ssl-mode=VERIFY_IDENTITY&cacertfile=/etc/ca.pem"
+        )
+
+      assert maria_modal.driver == :mysql
+      assert maria_modal.port == 3307
+      assert maria_modal.ssl_mode == :verify_full
+      assert maria_modal.cacertfile == "/etc/ca.pem"
+
+      sq_uri = ConnectionModal.new() |> ConnectionModal.apply_uri("sqlite:///tmp/local.db")
+      assert sq_uri.driver == :sqlite
+      assert sq_uri.database == "/tmp/local.db"
+
+      sq_mem = ConnectionModal.new() |> ConnectionModal.apply_uri("sqlite://:memory:")
+      assert sq_mem.driver == :sqlite
+      assert sq_mem.database == ":memory:"
 
       sqlite_modal = ConnectionModal.new() |> ConnectionModal.apply_uri("/var/data/strata.sqlite")
       assert sqlite_modal.driver == :sqlite
@@ -304,6 +336,10 @@ defmodule Strata.UI.Components.ConnectionModalTest do
         |> ConnectionModal.handle_key("pw")
         |> ConnectionModal.handle_key(:tab)
         |> ConnectionModal.handle_key("~/.ssh/id_ed25519")
+        |> ConnectionModal.handle_key(:tab)
+        |> ConnectionModal.handle_key("keypass")
+        |> ConnectionModal.handle_key(:tab)
+        |> ConnectionModal.handle_key(:space)
 
       prof = ConnectionModal.to_profile(filled)
       assert prof.ssh_profile_id == nil
@@ -313,7 +349,9 @@ defmodule Strata.UI.Components.ConnectionModalTest do
                port: 2222,
                username: "deploy",
                password: "pw",
-               identity_file: "~/.ssh/id_ed25519"
+               identity_file: "~/.ssh/id_ed25519",
+               passphrase: "keypass",
+               strict_host_key: true
              }
 
       # Re-opening from ConnectionProfile restores manual SSH mode and fields
@@ -324,6 +362,8 @@ defmodule Strata.UI.Components.ConnectionModalTest do
       assert reopened.ssh_username == "deploy"
       assert reopened.ssh_password == "pw"
       assert reopened.ssh_identity_file == "~/.ssh/id_ed25519"
+      assert reopened.ssh_passphrase == "keypass"
+      assert reopened.ssh_strict_host_key == true
 
       # Cycling back to :none hides manual SSH fields cleanly
       none_modal =
@@ -477,7 +517,7 @@ defmodule Strata.UI.Components.ConnectionModalTest do
       m1 = ConnectionModal.handle_key(modal, {:ctrl, "y"})
 
       assert Process.get(:strata_test_clipboard) ==
-               "postgres://alice:***@db.prod:5432/app?sslmode=require"
+               "postgres://alice:***@db.prod:5432/app?sslmode=verify-full"
 
       assert m1.status == :ok
 
@@ -487,7 +527,7 @@ defmodule Strata.UI.Components.ConnectionModalTest do
         |> ConnectionModal.handle_key({:ctrl, "y"})
 
       assert Process.get(:strata_test_clipboard) ==
-               "postgres://alice:s3cret@db.prod:5432/app?sslmode=require"
+               "postgres://alice:s3cret@db.prod:5432/app?sslmode=verify-full"
 
       assert m2.status_message =~ "(with password)"
 
@@ -539,6 +579,66 @@ defmodule Strata.UI.Components.ConnectionModalTest do
       ro_modal = ConnectionModal.new(safety_mode: :read_only)
       ro_prod = ConnectionModal.apply_dropdown_selection(ro_modal, :environment, :prod)
       assert ro_prod.safety_mode == :read_only
+    end
+
+    test "preserves advanced ConnectionProfile.options keys across edit and save" do
+      profile = %ConnectionProfile{
+        id: "adv_pg",
+        name: "Advanced PG",
+        driver: :postgres,
+        host: "db.internal",
+        port: 5432,
+        database: "app",
+        username: "app",
+        password: "pw",
+        options: %{
+          ssl: true,
+          ssl_opts: [verify: :verify_none],
+          timeout: 45_000,
+          connect_timeout: 12_000,
+          idle_interval: 30_000,
+          pool_size: 4,
+          safety_mode: :confirm_writes,
+          environment: :staging
+        }
+      }
+
+      updated =
+        ConnectionModal.new(profile: profile)
+        |> ConnectionModal.apply_dropdown_selection(:environment, :prod)
+        |> ConnectionModal.to_profile()
+
+      assert updated.options.ssl == true
+      assert updated.options.ssl_opts == [verify: :verify_none]
+      assert updated.options.timeout == 45_000
+      assert updated.options.connect_timeout == 12_000
+      assert updated.options.idle_interval == 30_000
+      assert updated.options.pool_size == 4
+      assert updated.options.safety_mode == :confirm_writes
+      assert updated.options.environment == :prod
+
+      # Changing ssl_mode clears legacy ssl_opts so :disable actually disables TLS
+      disabled =
+        ConnectionModal.new(profile: profile)
+        |> ConnectionModal.apply_dropdown_selection(:ssl_mode, :disable)
+        |> ConnectionModal.to_profile()
+
+      assert Strata.Adapter.resolve_ssl_option(disabled.options) == false
+
+      # Turning off Verify Host Key in manual SSH clears top-level options.strict_host_key
+      ssh_prof = %{
+        profile
+        | ssh: %{host: "bastion.io", port: 22, strict_host_key: true},
+          options: %{strict_host_key: true}
+      }
+
+      ssh_off =
+        ConnectionModal.new(profile: ssh_prof)
+        |> Map.put(:ssh_strict_host_key, false)
+        |> ConnectionModal.to_profile()
+
+      assert Map.get(ssh_off.ssh, :strict_host_key) == nil
+      assert Map.get(ssh_off.options, :strict_host_key) == nil
     end
 
     test "apply_test_result formats rich server version, ssh hop, and latency" do

@@ -150,7 +150,7 @@ defmodule Strata.UI.Handlers.QueryExec do
 
       app
       |> StateHelpers.update_tab_by_id(tab_id, fn t ->
-        Map.merge(t, %{query_running?: false, query_request_id: nil})
+        Map.merge(t, %{query_running?: false, query_request_id: :cancelled})
       end)
       |> Map.put(:status_message, status)
     else
@@ -175,8 +175,9 @@ defmodule Strata.UI.Handlers.QueryExec do
   @doc "Applies `:sql_query_finished` message onto state and optionally triggers schema refresh."
   def handle_sql_query_finished(state, req_id, tab_id, elapsed, profile, ddl?, result) do
     tab = Enum.find(state.tabs, &(&1.id == tab_id))
+    current_req_id = tab && Map.get(tab, :query_request_id)
 
-    if tab && Map.get(tab, :query_request_id) in [req_id, nil] do
+    if tab && current_req_id != :cancelled && current_req_id in [req_id, nil] do
       handle_sql_query_finished(state, tab_id, elapsed, profile, ddl?, result)
     else
       state
@@ -203,6 +204,7 @@ defmodule Strata.UI.Handlers.QueryExec do
       {:ok, %{columns: cols, rows: rows} = res_map} ->
         has_more? = Map.get(res_map, :has_more, false)
         ets_tab_id = Map.get(res_map, :ets_tab_id)
+        num_rows = Map.get(res_map, :num_rows)
         row_count = Map.get(res_map, :total_count, length(rows))
 
         grid =
@@ -217,16 +219,21 @@ defmodule Strata.UI.Handlers.QueryExec do
         if is_nil(ets_tab_id), do: Strata.DataStore.delete_tab_grid(tab_id)
 
         more_hint = if has_more?, do: "+", else: ""
-        record_query_history(state, tab_id, elapsed, :ok, row_count)
+        history_count = if cols == [] and is_integer(num_rows), do: num_rows, else: row_count
+        record_query_history(state, tab_id, elapsed, :ok, history_count)
+
+        status_msg =
+          if cols == [] and is_integer(num_rows) do
+            "⚡ Query executed successfully (#{num_rows} row(s) affected in #{elapsed}ms)"
+          else
+            "⚡ Query executed successfully (#{row_count}#{more_hint} rows in #{elapsed}ms)"
+          end
 
         state
         |> StateHelpers.update_tab_by_id(tab_id, fn tab ->
           Map.merge(tab, %{datagrid_state: grid, last_query_error: nil, query_running?: false})
         end)
-        |> Map.put(
-          :status_message,
-          "⚡ Query executed successfully (#{row_count}#{more_hint} rows in #{elapsed}ms)"
-        )
+        |> Map.put(:status_message, status_msg)
 
       {:error, reason} ->
         msg = Strata.Formatter.format_error(reason)
@@ -295,7 +302,9 @@ defmodule Strata.UI.Handlers.QueryExec do
 
     case Enum.find(state.tabs, &(&1.id == tab_id)) do
       %{kind: :query, datagrid_state: %DataGrid{} = grid} = tab ->
-        if req_id != nil and Map.get(tab, :query_request_id) not in [nil, req_id] do
+        current_req_id = Map.get(tab, :query_request_id)
+
+        if req_id != nil and (current_req_id == :cancelled or current_req_id not in [nil, req_id]) do
           state
         else
           case result do

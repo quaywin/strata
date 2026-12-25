@@ -61,6 +61,22 @@ defmodule Strata.Core.EnvResolver do
           |> Map.update(:username, nil, &resolve_string/1)
           |> Map.update(:password, nil, &resolve_string/1)
           |> Map.update(:identity_file, nil, &resolve_string/1)
+          |> then(fn s ->
+            if Map.has_key?(s, :passphrase),
+              do: Map.update(s, :passphrase, nil, &resolve_string/1),
+              else: s
+          end)
+
+        other ->
+          other
+      end
+
+    resolved_options =
+      case profile.options do
+        %{} = opts ->
+          if is_binary(Map.get(opts, :cacertfile)),
+            do: Map.update(opts, :cacertfile, nil, &resolve_string/1),
+            else: opts
 
         other ->
           other
@@ -73,7 +89,8 @@ defmodule Strata.Core.EnvResolver do
         database: resolve_string(profile.database),
         username: resolve_string(profile.username),
         password: resolve_string(profile.password),
-        ssh: resolved_ssh
+        ssh: resolved_ssh,
+        options: resolved_options
     }
   end
 
@@ -87,7 +104,8 @@ defmodule Strata.Core.EnvResolver do
       | host: resolve_string(ssh.host),
         username: resolve_string(ssh.username),
         password: resolve_string(ssh.password),
-        identity_file: resolve_string(ssh.identity_file)
+        identity_file: resolve_string(ssh.identity_file),
+        passphrase: resolve_string(ssh.passphrase)
     }
   end
 end

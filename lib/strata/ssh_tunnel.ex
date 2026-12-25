@@ -87,7 +87,7 @@ defmodule Strata.SSHTunnel do
 
     ssh_opts = build_ssh_opts(ssh_profile, self_pid)
 
-    case :ssh.connect(host_charlist, port, ssh_opts, 5000) do
+    case connect_with_agent_fallback(host_charlist, port, ssh_profile, ssh_opts) do
       {:ok, conn_ref} ->
         target_host_charlist = String.to_charlist(target_host)
 
@@ -174,10 +174,13 @@ defmodule Strata.SSHTunnel do
     _, _ -> :ok
   end
 
-  defp build_ssh_opts(%SSHProfile{} = profile, self_pid) do
+  @doc false
+  def build_ssh_opts(%SSHProfile{} = profile, self_pid \\ self()) do
+    strict_host_key? = Map.get(profile, :strict_host_key, false) == true
+
     opts = [
-      # Kept true by default for zero-friction first-time connects; consider opt-in strict known_hosts later.
-      silently_accept_hosts: true,
+      # Defaults to false for backward compatibility; set strict_host_key: true to enforce ~/.ssh/known_hosts.
+      silently_accept_hosts: not strict_host_key?,
       user_interaction: false,
       connect_timeout: 5000,
       keepalive: true,
@@ -247,5 +250,32 @@ defmodule Strata.SSHTunnel do
       end
 
     opts
+  end
+
+  defp connect_with_agent_fallback(host_charlist, port, %SSHProfile{} = profile, ssh_opts) do
+    has_explicit_key? =
+      is_binary(profile.identity_file) and profile.identity_file != "" and
+        File.exists?(Path.expand(profile.identity_file))
+
+    has_password? = is_binary(profile.password) and profile.password != ""
+
+    if not has_explicit_key? and not has_password? and ssh_agent_available?() do
+      agent_opts = [{:key_cb, {:ssh_agent, []}} | Keyword.delete(ssh_opts, :key_cb)]
+
+      case :ssh.connect(host_charlist, port, agent_opts, 5000) do
+        {:ok, _} = ok -> ok
+        {:error, _agent_reason} -> :ssh.connect(host_charlist, port, ssh_opts, 5000)
+      end
+    else
+      :ssh.connect(host_charlist, port, ssh_opts, 5000)
+    end
+  end
+
+  @doc false
+  def ssh_agent_available? do
+    case System.get_env("SSH_AUTH_SOCK") do
+      sock when is_binary(sock) and sock != "" -> File.exists?(sock)
+      _ -> false
+    end
   end
 end

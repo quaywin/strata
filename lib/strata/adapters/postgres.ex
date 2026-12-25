@@ -63,10 +63,21 @@ defmodule Strata.Adapter.Postgres do
 
   @doc false
   def pg_opts(%ConnectionProfile{} = profile, host, port, extra_opts \\ []) do
+    raw_opts = profile.options || %{}
+    ssl_opt = Strata.Adapter.resolve_ssl_option(raw_opts)
+
     profile_opts =
-      profile.options
-      |> Kernel.||(%{})
-      |> Map.drop([:safety_mode, :environment])
+      raw_opts
+      |> Map.drop([
+        :safety_mode,
+        :environment,
+        :ssl,
+        :ssl_opts,
+        :ssl_mode,
+        :cacertfile,
+        :query_timeout,
+        :strict_host_key
+      ])
       |> Map.to_list()
 
     base = [
@@ -74,7 +85,8 @@ defmodule Strata.Adapter.Postgres do
       port: port || default_port(),
       username: profile.username || "postgres",
       password: profile.password || "",
-      database: profile.database || "postgres"
+      database: profile.database || "postgres",
+      ssl: ssl_opt
     ]
 
     (base ++ profile_opts)
@@ -87,19 +99,42 @@ defmodule Strata.Adapter.Postgres do
 
   @impl true
   def execute_transaction(conn, statements) when is_pid(conn) and is_list(statements) do
-    Strata.Adapter.run_db_transaction(Postgrex, conn, statements)
+    execute_transaction(conn, statements, [])
+  end
+
+  @impl true
+  def execute_transaction(conn, statements, opts)
+      when is_pid(conn) and is_list(statements) and is_list(opts) do
+    Strata.Adapter.run_db_transaction(Postgrex, conn, statements, opts)
   end
 
   @impl true
   def execute_query(conn, sql, params) when is_pid(conn) do
-    case Postgrex.query(conn, sql, params) do
-      {:ok, %Postgrex.Result{columns: cols, rows: rows}} ->
-        str_cols = Enum.map(cols, &to_string/1)
-        {:ok, %{columns: str_cols, rows: rows}}
+    execute_query(conn, sql, params, [])
+  end
+
+  @impl true
+  def execute_query(conn, sql, params, opts) when is_pid(conn) and is_list(opts) do
+    q_opts =
+      case Keyword.get(opts, :timeout) do
+        t when is_integer(t) and t > 0 -> [timeout: t]
+        _ -> []
+      end
+
+    case Postgrex.query(conn, sql, params, q_opts) do
+      {:ok, %Postgrex.Result{} = result} ->
+        {:ok, format_result(result)}
 
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  @doc false
+  def format_result(%Postgrex.Result{columns: cols, rows: rows, num_rows: num_rows}) do
+    str_cols = if is_list(cols), do: Enum.map(cols, &to_string/1), else: []
+    safe_rows = if is_list(rows), do: rows, else: []
+    %{columns: str_cols, rows: safe_rows, num_rows: num_rows || length(safe_rows)}
   end
 
   @impl true
@@ -128,10 +163,12 @@ defmodule Strata.Adapter.Postgres do
     schema_name = if is_binary(schema) and schema != "", do: schema, else: "public"
 
     sql = """
-    SELECT table_name
-    FROM information_schema.tables
-    WHERE table_schema = $1 AND table_type = 'BASE TABLE'
-    ORDER BY table_name;
+    SELECT cl.relname
+    FROM pg_catalog.pg_class cl
+    JOIN pg_catalog.pg_namespace ns ON ns.oid = cl.relnamespace
+    WHERE ns.nspname = $1
+      AND cl.relkind IN ('r', 'p', 'v', 'm')
+    ORDER BY cl.relname;
     """
 
     case execute_query(conn, sql, [schema_name]) do

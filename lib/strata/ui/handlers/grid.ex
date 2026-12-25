@@ -362,24 +362,19 @@ defmodule Strata.UI.Handlers.Grid do
             Strata.TaskRunner.start(fn ->
               res =
                 if is_map(active_filter) do
-                  qualified = Sidebar.qualify_table(profile.driver, tbl, schema)
-
-                  case Strata.QueryBuilder.build_filter_select(
-                         profile.driver,
-                         qualified,
+                  case Strata.UI.Handlers.FilterQuery.execute_filter_page(
+                         profile,
+                         schema,
+                         tbl,
                          grid.columns,
                          active_filter,
+                         batch_size: 100,
+                         offset: 0,
                          order_by: sort_by,
                          sample_row: sample_row
                        ) do
-                    {:ok, {sql, params}} ->
-                      case Strata.ConnectionWorker.execute_query_for_profile(profile, sql, params) do
-                        {:ok, %{columns: cols, rows: rows}} -> {:ok, cols, rows}
-                        {:error, reason} -> {:error, reason}
-                      end
-
-                    {:error, reason} ->
-                      {:error, reason}
+                    {:ok, %{columns: cols, rows: rows}} -> {:ok, cols, rows}
+                    {:error, reason} -> {:error, reason}
                   end
                 else
                   Sidebar.fetch_table_chunk(profile, tbl, 0, 100,
@@ -465,13 +460,32 @@ defmodule Strata.UI.Handlers.Grid do
       offset = DataGrid.base_row_count(grid)
       batch_size = grid.batch_size || 100
       schema = (tab && Map.get(tab, :schema)) || app.selected_schema
+      active_filter = app.active_filter
+      sample_row = List.first(grid.rows) || []
 
       Strata.TaskRunner.start(fn ->
         result =
-          Sidebar.fetch_table_chunk(profile, table_name, offset, batch_size,
-            schema: schema,
-            order_by: grid.sort_by
-          )
+          if is_map(active_filter) do
+            case Strata.UI.Handlers.FilterQuery.execute_filter_page(
+                   profile,
+                   schema,
+                   table_name,
+                   grid.columns,
+                   active_filter,
+                   batch_size: batch_size,
+                   offset: offset,
+                   order_by: grid.sort_by,
+                   sample_row: sample_row
+                 ) do
+              {:ok, %{columns: cols, rows: rows}} -> {:ok, cols, rows}
+              {:error, reason} -> {:error, reason}
+            end
+          else
+            Sidebar.fetch_table_chunk(profile, table_name, offset, batch_size,
+              schema: schema,
+              order_by: grid.sort_by
+            )
+          end
 
         send(target_pid, {:table_chunk_loaded, tab_id, table_name, offset, result})
       end)

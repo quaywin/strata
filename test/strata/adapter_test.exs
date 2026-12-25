@@ -41,5 +41,19 @@ defmodule Strata.AdapterTest do
       assert Adapter.quote_identifier(:sqlite, ~s(a"b)) == ~s("a""b")
       assert Adapter.quote_identifier(:mysql, "my`table") == "`my``table`"
     end
+
+    test "normalizes nil columns/rows and preserves num_rows for DDL/DML results" do
+      pg_res = %Postgrex.Result{command: :update, columns: nil, rows: nil, num_rows: 3}
+      assert Postgres.format_result(pg_res) == %{columns: [], rows: [], num_rows: 3}
+
+      pg_sel = %Postgrex.Result{command: :select, columns: ["id"], rows: [[1]], num_rows: 1}
+      assert Postgres.format_result(pg_sel) == %{columns: ["id"], rows: [[1]], num_rows: 1}
+
+      my_res = %MyXQL.Result{columns: nil, rows: nil, num_rows: 2}
+      assert MySQL.format_result(my_res) == %{columns: [], rows: [], num_rows: 2}
+
+      my_sel = %MyXQL.Result{columns: ["name"], rows: [["a"]], num_rows: 1}
+      assert MySQL.format_result(my_sel) == %{columns: ["name"], rows: [["a"]], num_rows: 1}
+    end
   end
 end

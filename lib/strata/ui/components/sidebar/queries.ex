@@ -136,7 +136,7 @@ defmodule Strata.UI.Components.Sidebar.Queries do
 
   def qualify_table(driver, table_name, schema) do
     case Strata.Adapter.normalize_driver(driver) do
-      :postgres ->
+      norm when norm in [:postgres, :mysql] ->
         Strata.Adapter.quote_identifier(driver, schema) <>
           "." <> Strata.Adapter.quote_identifier(driver, table_name)
 
@@ -193,32 +193,113 @@ defmodule Strata.UI.Components.Sidebar.Queries do
   end
 
   @doc """
-  Fetches exact total row count (`SELECT COUNT(*)`) for a table.
+  Fetches row count for a table.
+
+  Uses fast catalog estimates on Postgres (`pg_class.reltuples`) and MySQL
+  (`information_schema.tables.table_rows`) unless `exact?: true` is passed,
+  falling back to `SELECT COUNT(*)` when no usable estimate exists (e.g.
+  unanalyzed Postgres tables where `reltuples = -1`). SQLite always uses
+  exact `SELECT COUNT(*)`.
   """
   @spec fetch_table_count(Strata.ConnectionProfile.t(), String.t(), keyword()) ::
           {:ok, non_neg_integer()} | {:error, term()}
   def fetch_table_count(profile, table_name, opts \\ []) do
     schema = Keyword.get(opts, :schema)
-    qualified_table = qualify_table(profile.driver, table_name, schema)
-    sql = "SELECT COUNT(*) FROM #{qualified_table};"
+    exact? = Keyword.get(opts, :exact?, false)
+    driver = Strata.Adapter.normalize_driver(profile.driver)
 
-    case Strata.ConnectionWorker.execute_query_for_profile(profile, sql) do
-      {:ok, %{rows: [[count | _] | _]}} when is_integer(count) ->
-        {:ok, count}
+    if exact? or driver == :sqlite do
+      fetch_exact_table_count(profile, table_name, schema)
+    else
+      case fetch_estimated_table_count(profile, driver, table_name, schema) do
+        {:ok, count} when is_integer(count) and count >= 0 ->
+          {:ok, count}
 
-      {:ok, %{rows: [[count | _] | _]}} when is_binary(count) ->
-        case Integer.parse(count) do
-          {int, _} -> {:ok, int}
-          :error -> {:error, :invalid_count}
-        end
+        {:error, reason} ->
+          if Strata.ConnectionWorker.connection_error?(reason) do
+            {:error, reason}
+          else
+            fetch_exact_table_count(profile, table_name, schema)
+          end
 
-      {:error, reason} ->
-        {:error, reason}
-
-      _ ->
-        {:error, :invalid_count}
+        _ ->
+          fetch_exact_table_count(profile, table_name, schema)
+      end
     end
   rescue
     e -> {:error, Exception.message(e)}
   end
+
+  @doc false
+  def estimated_count_query(driver, table_name, schema, default_db \\ nil) do
+    case Strata.Adapter.normalize_driver(driver) do
+      :postgres ->
+        target_schema = if is_binary(schema) and schema != "", do: schema, else: "public"
+
+        {
+          "SELECT c.reltuples::bigint FROM pg_catalog.pg_class c " <>
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " <>
+            "WHERE n.nspname = $1 AND c.relname = $2 LIMIT 1;",
+          [target_schema, table_name]
+        }
+
+      :mysql ->
+        target_schema =
+          cond do
+            is_binary(schema) and schema != "" -> schema
+            is_binary(default_db) and default_db != "" -> default_db
+            true -> nil
+          end
+
+        if target_schema do
+          {
+            "SELECT TABLE_ROWS FROM information_schema.tables " <>
+              "WHERE table_schema = ? AND table_name = ? LIMIT 1;",
+            [target_schema, table_name]
+          }
+        else
+          nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp fetch_estimated_table_count(profile, driver, table_name, schema) do
+    case estimated_count_query(driver, table_name, schema, profile.database) do
+      {sql, params} ->
+        case Strata.ConnectionWorker.execute_query_for_profile(profile, sql, params) do
+          {:ok, %{rows: [[count | _] | _]}} -> parse_count_value(count)
+          {:error, reason} -> {:error, reason}
+          _ -> {:error, :no_estimate}
+        end
+
+      nil ->
+        {:error, :no_estimate}
+    end
+  end
+
+  defp fetch_exact_table_count(profile, table_name, schema) do
+    qualified_table = qualify_table(profile.driver, table_name, schema)
+    sql = "SELECT COUNT(*) FROM #{qualified_table};"
+
+    case Strata.ConnectionWorker.execute_query_for_profile(profile, sql) do
+      {:ok, %{rows: [[count | _] | _]}} -> parse_count_value(count)
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_count}
+    end
+  end
+
+  defp parse_count_value(count) when is_integer(count), do: {:ok, count}
+  defp parse_count_value(count) when is_float(count), do: {:ok, trunc(count)}
+
+  defp parse_count_value(count) when is_binary(count) do
+    case Integer.parse(count) do
+      {int, _} -> {:ok, int}
+      :error -> {:error, :invalid_count}
+    end
+  end
+
+  defp parse_count_value(_), do: {:error, :invalid_count}
 end

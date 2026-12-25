@@ -14,9 +14,20 @@ defmodule Strata.UI.Components.ConnectionURI do
     trimmed = String.trim(input)
 
     cond do
-      String.starts_with?(trimmed, ["postgres://", "postgresql://", "mysql://"]) ->
+      String.starts_with?(trimmed, [
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mysql2://",
+        "mariadb://"
+      ]) ->
         uri = URI.parse(trimmed)
-        driver = if String.starts_with?(trimmed, "mysql://"), do: :mysql, else: :postgres
+
+        driver =
+          if String.starts_with?(trimmed, ["mysql://", "mysql2://", "mariadb://"]),
+            do: :mysql,
+            else: :postgres
+
         port = uri.port || default_port(driver)
         host = if is_binary(uri.host) and uri.host != "", do: uri.host, else: "localhost"
         db = uri.path |> to_string() |> String.trim_leading("/")
@@ -35,9 +46,23 @@ defmodule Strata.UI.Components.ConnectionURI do
 
         query_map = if is_binary(uri.query), do: URI.decode_query(uri.query), else: %{}
 
-        ssl? =
-          Map.get(query_map, "sslmode") in ["require", "verify-ca", "verify-full"] or
-            Map.get(query_map, "ssl") == "true"
+        ssl_mode =
+          cond do
+            Map.has_key?(query_map, "sslmode") ->
+              Strata.Adapter.normalize_ssl_mode(Map.get(query_map, "sslmode"))
+
+            Map.has_key?(query_map, "ssl-mode") ->
+              Strata.Adapter.normalize_ssl_mode(Map.get(query_map, "ssl-mode"))
+
+            Map.get(query_map, "ssl") == "true" ->
+              :verify_full
+
+            true ->
+              :disable
+          end
+
+        ssl? = ssl_mode != :disable
+        cacertfile = Map.get(query_map, "sslrootcert") || Map.get(query_map, "cacertfile") || ""
 
         {:ok,
          %{
@@ -47,8 +72,22 @@ defmodule Strata.UI.Components.ConnectionURI do
            database: db,
            username: user,
            password: pass,
-           ssl: ssl?
+           ssl: ssl?,
+           ssl_mode: ssl_mode,
+           cacertfile: cacertfile
          }}
+
+      String.starts_with?(trimmed, ["sqlite://", "sqlite3://"]) ->
+        raw_path =
+          trimmed
+          |> String.replace_prefix("sqlite3://", "")
+          |> String.replace_prefix("sqlite://", "")
+          |> String.split("?", parts: 2)
+          |> hd()
+          |> URI.decode()
+
+        db_path = if raw_path == "", do: ":memory:", else: raw_path
+        {:ok, %{driver: :sqlite, port: 0, database: db_path}}
 
       Regex.match?(~r/\.(db|sqlite|sqlite3)$/i, trimmed) or trimmed == ":memory:" ->
         {:ok, %{driver: :sqlite, port: 0, database: trimmed}}
@@ -84,12 +123,7 @@ defmodule Strata.UI.Components.ConnectionURI do
       userinfo = format_userinfo(user, pass, include_password?)
       auth_part = if userinfo != "", do: "#{userinfo}@", else: ""
 
-      ssl_query =
-        if ssl_enabled?(profile_or_modal) do
-          if driver == :mysql, do: "?ssl-mode=REQUIRED", else: "?sslmode=require"
-        else
-          ""
-        end
+      ssl_query = format_ssl_query(driver, profile_or_modal)
 
       "#{scheme}://#{auth_part}#{host}:#{port}/#{db}#{ssl_query}"
     end
@@ -285,6 +319,40 @@ defmodule Strata.UI.Components.ConnectionURI do
     end
   end
 
+  defp format_ssl_query(driver, map) do
+    case effective_ssl_mode(map) do
+      :disable ->
+        ""
+
+      :require ->
+        if driver == :mysql, do: "?ssl-mode=REQUIRED", else: "?sslmode=require"
+
+      :verify_ca ->
+        if driver == :mysql, do: "?ssl-mode=VERIFY_CA", else: "?sslmode=verify-ca"
+
+      :verify_full ->
+        if driver == :mysql, do: "?ssl-mode=VERIFY_IDENTITY", else: "?sslmode=verify-full"
+    end
+  end
+
+  defp effective_ssl_mode(map) do
+    opts = Map.get(map, :options) || %{}
+
+    cond do
+      Map.get(map, :ssl_mode) != nil ->
+        Strata.Adapter.normalize_ssl_mode(Map.get(map, :ssl_mode))
+
+      is_map(opts) and (Map.get(opts, :ssl_mode) != nil or Map.get(opts, "ssl_mode") != nil) ->
+        Strata.Adapter.effective_ssl_mode(opts)
+
+      ssl_enabled?(map) ->
+        :verify_full
+
+      true ->
+        :disable
+    end
+  end
+
   defp ssl_enabled?(map) do
     opts = Map.get(map, :options) || %{}
 
@@ -359,6 +427,14 @@ defmodule Strata.UI.Components.ConnectionURI do
     end)
   end
 
+  def dropdown_options(modal, :ssl_mode, _drivers, _safety_modes) do
+    current = Strata.Adapter.normalize_ssl_mode(Map.get(modal, :ssl_mode, :disable))
+
+    Enum.map(Strata.Adapter.ssl_modes(), fn mode ->
+      %{value: mode, label: Strata.Adapter.ssl_mode_label(mode), selected?: mode == current}
+    end)
+  end
+
   def dropdown_options(modal, :safety_mode, _drivers, safety_modes) do
     current = SafeMode.normalize_mode(modal.safety_mode)
 
@@ -428,12 +504,22 @@ defmodule Strata.UI.Components.ConnectionURI do
 
     pass_raw = to_string(modal.password || "")
     ssh_pass_raw = to_string(modal.ssh_password || "")
+    ssh_passphrase_raw = to_string(Map.get(modal, :ssh_passphrase) || "")
 
     pass_display =
       if reveal?, do: pass_raw, else: String.duplicate("*", String.length(pass_raw))
 
     ssh_pass_display =
       if reveal?, do: ssh_pass_raw, else: String.duplicate("*", String.length(ssh_pass_raw))
+
+    ssh_passphrase_display =
+      if reveal?,
+        do: ssh_passphrase_raw,
+        else: String.duplicate("*", String.length(ssh_passphrase_raw))
+
+    ssl_mode = Strata.Adapter.normalize_ssl_mode(Map.get(modal, :ssl_mode, :disable))
+    cacertfile = to_string(Map.get(modal, :cacertfile) || "")
+    strict_hk? = Map.get(modal, :ssh_strict_host_key, false) == true
 
     all_field_defs = %{
       name: %{
@@ -471,11 +557,23 @@ defmodule Strata.UI.Components.ConnectionURI do
         revealed?: reveal?,
         type: :password
       },
-      ssl: %{
+      ssl_mode: %{
         label: "SSL Mode",
-        key: :ssl,
-        value: if(modal.ssl, do: "Enabled", else: "Disabled"),
-        type: :toggle
+        key: :ssl_mode,
+        value: Strata.Adapter.ssl_mode_label(ssl_mode),
+        type: :select,
+        options: Enum.map(Strata.Adapter.ssl_modes(), &Strata.Adapter.ssl_mode_label/1)
+      },
+      cacertfile: %{
+        label: "CA Cert File",
+        key: :cacertfile,
+        value:
+          if(cacertfile == "",
+            do: "(Optional, system CAs if blank)",
+            else: cacertfile
+          ),
+        placeholder?: cacertfile == "",
+        type: :text
       },
       auto_connect: %{
         label: "Auto-Connect",
@@ -536,6 +634,19 @@ defmodule Strata.UI.Components.ConnectionURI do
         placeholder?: modal.ssh_identity_file == "",
         type: :text
       },
+      ssh_passphrase: %{
+        label: "Key Passphrase",
+        key: :ssh_passphrase,
+        value: ssh_passphrase_display,
+        revealed?: reveal?,
+        type: :password
+      },
+      ssh_strict_host_key: %{
+        label: "Verify Host Key",
+        key: :ssh_strict_host_key,
+        value: if(strict_hk?, do: "Enabled (known_hosts)", else: "Disabled (accept new hosts)"),
+        type: :toggle
+      },
       test_button: %{label: "[⚡ Test Connection]", key: :test_button, type: :button},
       save_button: %{label: "[ Save (ctrl+s) ]", key: :save_button, type: :button},
       cancel_button: %{label: "[ Cancel (esc) ]", key: :cancel_button, type: :button}
@@ -548,10 +659,12 @@ defmodule Strata.UI.Components.ConnectionURI do
           modal.database,
           modal.username,
           modal.password,
+          Map.get(modal, :cacertfile),
           modal.ssh_host,
           modal.ssh_username,
           modal.ssh_password,
-          modal.ssh_identity_file
+          modal.ssh_identity_file,
+          Map.get(modal, :ssh_passphrase)
         ],
         &EnvResolver.has_env_placeholder?/1
       )

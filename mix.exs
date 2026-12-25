@@ -133,6 +133,7 @@ defmodule Strata.MixProject do
         verify_exqlite_nif(release, :linux)
 
       :darwin ->
+        Application.put_env(:burrito, :erts_resolver, Strata.Release.LinuxERTSResolver)
         verify_ex_ratatui_darwin_nif(release)
         verify_exqlite_nif(release, :darwin)
 
@@ -353,7 +354,8 @@ end
 defmodule Strata.Release.SyncOTPNIFs do
   @moduledoc false
 
-  def execute(%{work_dir: work_dir, target: %{os: :linux}} = context) do
+  def execute(%{work_dir: work_dir, target: %{os: os}} = context)
+      when os in [:linux, :darwin] do
     lib_dir = Path.join(work_dir, "lib")
     entries = File.ls!(lib_dir)
 

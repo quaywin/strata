@@ -177,17 +177,23 @@ defmodule Strata.UI.Components.ExportModal do
 
   @doc """
   Formats columns and rows data according to export options (CSV, JSON, or SQL).
+  Options:
+    - `:table_name` - target table name for SQL INSERT statements (default `"export_table"`)
+    - `:schema` - optional schema/database name for SQL identifier qualification
+    - `:driver` - database driver for SQL identifier quoting (default `:postgres`)
   """
   def format_export(%__MODULE__{} = modal, columns, rows, opts \\ []) do
     table_name = Keyword.get(opts, :table_name, "export_table")
+    schema = Keyword.get(opts, :schema)
+    driver = Keyword.get(opts, :driver, :postgres)
 
     case modal.format do
       :csv ->
-        header = Enum.join(columns, ",") <> "\n"
+        header = Enum.map_join(columns, ",", &format_csv_field/1) <> "\n"
 
         row_lines =
           Enum.map(rows, fn row ->
-            Enum.map(row, &format_csv_field/1) |> Enum.join(",")
+            Enum.map_join(row, ",", &format_csv_field/1)
           end)
 
         header <> Enum.join(row_lines, "\n") <> if(row_lines != [], do: "\n", else: "")
@@ -195,18 +201,29 @@ defmodule Strata.UI.Components.ExportModal do
       :json ->
         maps =
           Enum.map(rows, fn row ->
-            Enum.zip(columns, row) |> Enum.into(%{})
+            columns
+            |> Enum.zip(Enum.map(row, &format_json_value/1))
+            |> Enum.into(%{})
           end)
 
         Jason.encode!(maps, pretty: true)
 
       :sql ->
-        cols_str = Enum.join(columns, ", ")
+        qualified =
+          if is_binary(schema) and schema != "" do
+            Strata.Adapter.quote_identifier(driver, schema) <>
+              "." <> Strata.Adapter.quote_identifier(driver, table_name)
+          else
+            Strata.Adapter.quote_identifier(driver, table_name)
+          end
+
+        cols_str =
+          Enum.map_join(columns, ", ", &Strata.Adapter.quote_identifier(driver, to_string(&1)))
 
         statements =
           Enum.map(rows, fn row ->
-            vals_str = Enum.map(row, &format_sql_value/1) |> Enum.join(", ")
-            "INSERT INTO #{table_name} (#{cols_str}) VALUES (#{vals_str});"
+            vals_str = Enum.map_join(row, ", ", &format_sql_value/1)
+            "INSERT INTO #{qualified} (#{cols_str}) VALUES (#{vals_str});"
           end)
 
         Enum.join(statements, "\n") <> if(statements != [], do: "\n", else: "")
@@ -271,7 +288,7 @@ defmodule Strata.UI.Components.ExportModal do
 
   def dropdown_options(%__MODULE__{} = modal, :scope) do
     [
-      %{value: :all, label: "all (All query rows)", selected?: modal.scope == :all},
+      %{value: :all, label: "loaded (All loaded rows)", selected?: modal.scope == :all},
       %{value: :visible, label: "visible (Current page/view)", selected?: modal.scope == :visible}
     ]
   end
@@ -340,23 +357,52 @@ defmodule Strata.UI.Components.ExportModal do
   defp format_csv_field(nil), do: ""
 
   defp format_csv_field(val) do
-    str = to_string(val)
+    str = export_string(val)
 
-    if String.contains?(str, [",", "\"", "\n"]) do
+    if String.contains?(str, [",", "\"", "\n", "\r"]) do
       "\"" <> String.replace(str, "\"", "\"\"") <> "\""
     else
       str
     end
   end
 
+  defp format_json_value(nil), do: nil
+  defp format_json_value(val) when is_boolean(val) or is_number(val), do: val
+
+  defp format_json_value(val) when is_binary(val) do
+    if String.printable?(val), do: val, else: Strata.Formatter.sanitize_cell(val)
+  end
+
+  defp format_json_value(%_{} = struct), do: struct
+
+  defp format_json_value(val) when is_map(val) do
+    Map.new(val, fn {k, v} -> {k, format_json_value(v)} end)
+  end
+
+  defp format_json_value(val) when is_list(val) do
+    Enum.map(val, &format_json_value/1)
+  end
+
+  defp format_json_value(val), do: export_string(val)
+
   defp format_sql_value(nil), do: "NULL"
   defp format_sql_value(val) when is_integer(val) or is_float(val), do: to_string(val)
   defp format_sql_value(val) when is_boolean(val), do: if(val, do: "TRUE", else: "FALSE")
 
   defp format_sql_value(val) do
-    str = to_string(val)
+    str = export_string(val)
     "'" <> String.replace(str, "'", "''") <> "'"
   end
+
+  defp export_string(val) when is_binary(val) do
+    if String.printable?(val), do: val, else: Strata.Formatter.sanitize_cell(val)
+  end
+
+  defp export_string(val) when is_map(val) or is_list(val) or is_tuple(val) do
+    Strata.Formatter.sanitize_cell(val)
+  end
+
+  defp export_string(val), do: to_string(val)
 
   @impl Strata.UI.Modal
   def modal_dims(%__MODULE__{status_message: status_message}, {_w, h}) do

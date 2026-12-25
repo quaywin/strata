@@ -19,7 +19,7 @@ defmodule Strata.UI.Components.ConnectionModal do
     :database,
     :username,
     :password,
-    :ssl,
+    :ssl_mode,
     :auto_connect,
     :safety_mode,
     :environment,
@@ -30,7 +30,9 @@ defmodule Strata.UI.Components.ConnectionModal do
     :ssh_port,
     :ssh_username,
     :ssh_password,
-    :ssh_identity_file
+    :ssh_identity_file,
+    :ssh_passphrase,
+    :ssh_strict_host_key
   ]
   @button_fields [
     :test_button,
@@ -44,11 +46,13 @@ defmodule Strata.UI.Components.ConnectionModal do
     :database,
     :username,
     :password,
+    :cacertfile,
     :ssh_host,
     :ssh_port,
     :ssh_username,
     :ssh_password,
-    :ssh_identity_file
+    :ssh_identity_file,
+    :ssh_passphrase
   ]
 
   @behaviour Strata.UI.Modal
@@ -63,9 +67,12 @@ defmodule Strata.UI.Components.ConnectionModal do
     username: "postgres",
     password: "",
     ssl: false,
+    ssl_mode: :disable,
+    cacertfile: "",
     auto_connect: false,
     safety_mode: :unrestricted,
     environment: :none,
+    extra_options: %{},
     reveal_password?: false,
     cursor_pos: nil,
     ssh_mode: :none,
@@ -75,6 +82,8 @@ defmodule Strata.UI.Components.ConnectionModal do
     ssh_username: "",
     ssh_password: "",
     ssh_identity_file: "",
+    ssh_passphrase: "",
+    ssh_strict_host_key: false,
     focused_field: :name,
     status: :idle,
     status_message: nil
@@ -90,9 +99,12 @@ defmodule Strata.UI.Components.ConnectionModal do
           username: String.t(),
           password: String.t(),
           ssl: boolean(),
+          ssl_mode: atom(),
+          cacertfile: String.t(),
           auto_connect: boolean(),
           safety_mode: SafeMode.mode(),
           environment: ConnectionEnv.env(),
+          extra_options: map(),
           reveal_password?: boolean(),
           cursor_pos: non_neg_integer() | nil,
           ssh_mode: :none | :profile | :manual,
@@ -102,6 +114,8 @@ defmodule Strata.UI.Components.ConnectionModal do
           ssh_username: String.t(),
           ssh_password: String.t(),
           ssh_identity_file: String.t(),
+          ssh_passphrase: String.t(),
+          ssh_strict_host_key: boolean(),
           focused_field: atom(),
           status: :idle | :testing | :ok | :error,
           status_message: String.t() | nil
@@ -118,7 +132,8 @@ defmodule Strata.UI.Components.ConnectionModal do
       if profile do
         ssh_map = Map.get(profile, :ssh)
 
-        {ssh_mode, ssh_id, ssh_host, ssh_port, ssh_user, ssh_pass, ssh_key} =
+        {ssh_mode, ssh_id, ssh_host, ssh_port, ssh_user, ssh_pass, ssh_key, ssh_passphrase,
+         ssh_strict_hk} =
           cond do
             is_map(ssh_map) and to_string(Map.get(ssh_map, :host) || "") |> String.trim() != "" ->
               {
@@ -128,15 +143,21 @@ defmodule Strata.UI.Components.ConnectionModal do
                 Map.get(ssh_map, :port) || 22,
                 Map.get(ssh_map, :username) || "",
                 Map.get(ssh_map, :password) || "",
-                Map.get(ssh_map, :identity_file) || ""
+                Map.get(ssh_map, :identity_file) || "",
+                Map.get(ssh_map, :passphrase) || "",
+                Map.get(ssh_map, :strict_host_key) == true or
+                  Map.get(profile.options || %{}, :strict_host_key) == true
               }
 
             is_binary(profile.ssh_profile_id) and profile.ssh_profile_id != "" ->
-              {:profile, profile.ssh_profile_id, "", 22, "", "", ""}
+              {:profile, profile.ssh_profile_id, "", 22, "", "", "", "", false}
 
             true ->
-              {:none, nil, "", 22, "", "", ""}
+              {:none, nil, "", 22, "", "", "", "", false}
           end
+
+        prof_opts = profile.options || %{}
+        eff_ssl_mode = Strata.Adapter.effective_ssl_mode(prof_opts)
 
         %__MODULE__{
           id: profile.id,
@@ -147,17 +168,23 @@ defmodule Strata.UI.Components.ConnectionModal do
           database: profile.database || "",
           username: profile.username || "",
           password: profile.password || "",
-          ssl: Map.get(profile.options || %{}, :ssl, false),
+          ssl: eff_ssl_mode != :disable,
+          ssl_mode: eff_ssl_mode,
+          cacertfile: to_string(Map.get(prof_opts, :cacertfile) || ""),
           auto_connect: Map.get(profile, :auto_connect, false) == true,
           safety_mode: SafeMode.mode(profile),
           environment: ConnectionEnv.get(profile),
+          extra_options:
+            Map.drop(prof_opts, [:ssl, :ssl_mode, :cacertfile, :safety_mode, :environment]),
           ssh_mode: ssh_mode,
           ssh_profile_id: ssh_id,
           ssh_host: ssh_host,
           ssh_port: ssh_port,
           ssh_username: ssh_user,
           ssh_password: ssh_pass,
-          ssh_identity_file: ssh_key
+          ssh_identity_file: ssh_key,
+          ssh_passphrase: ssh_passphrase,
+          ssh_strict_host_key: ssh_strict_hk
         }
       else
         %__MODULE__{
@@ -177,18 +204,32 @@ defmodule Strata.UI.Components.ConnectionModal do
     modal = struct(base, opts_without_profile)
 
     cond do
-      Keyword.has_key?(opts_without_profile, :ssh_mode) ->
-        modal
+      Keyword.has_key?(opts_without_profile, :ssl_mode) ->
+        mode = Strata.Adapter.normalize_ssl_mode(modal.ssl_mode)
+        %{modal | ssl_mode: mode, ssl: mode != :disable}
 
-      is_binary(modal.ssh_profile_id) and modal.ssh_profile_id != "" ->
-        %{modal | ssh_mode: :profile}
-
-      String.trim(modal.ssh_host || "") != "" ->
-        %{modal | ssh_mode: :manual}
+      Keyword.has_key?(opts_without_profile, :ssl) and modal.ssl == true and
+          modal.ssl_mode == :disable ->
+        %{modal | ssl_mode: :verify_full}
 
       true ->
         modal
     end
+    |> then(fn m ->
+      cond do
+        Keyword.has_key?(opts_without_profile, :ssh_mode) ->
+          m
+
+        is_binary(m.ssh_profile_id) and m.ssh_profile_id != "" ->
+          %{m | ssh_mode: :profile}
+
+        String.trim(m.ssh_host || "") != "" ->
+          %{m | ssh_mode: :manual}
+
+        true ->
+          m
+      end
+    end)
   end
 
   @doc """
@@ -213,14 +254,25 @@ defmodule Strata.UI.Components.ConnectionModal do
           ssh_host = String.trim(modal.ssh_host || "")
 
           if ssh_host != "" do
-            {nil,
-             %{
-               host: ssh_host,
-               port: modal.ssh_port || 22,
-               username: String.trim(modal.ssh_username || ""),
-               password: modal.ssh_password || "",
-               identity_file: String.trim(modal.ssh_identity_file || "")
-             }}
+            base_ssh = %{
+              host: ssh_host,
+              port: modal.ssh_port || 22,
+              username: String.trim(modal.ssh_username || ""),
+              password: modal.ssh_password || "",
+              identity_file: String.trim(modal.ssh_identity_file || "")
+            }
+
+            base_ssh =
+              if to_string(modal.ssh_passphrase || "") != "",
+                do: Map.put(base_ssh, :passphrase, modal.ssh_passphrase),
+                else: base_ssh
+
+            base_ssh =
+              if modal.ssh_strict_host_key == true,
+                do: Map.put(base_ssh, :strict_host_key, true),
+                else: base_ssh
+
+            {nil, base_ssh}
           else
             {nil, nil}
           end
@@ -236,6 +288,39 @@ defmodule Strata.UI.Components.ConnectionModal do
           end
       end
 
+    eff_ssl_mode =
+      cond do
+        modal.ssl_mode != :disable -> Strata.Adapter.normalize_ssl_mode(modal.ssl_mode)
+        modal.ssl == true -> :verify_full
+        true -> :disable
+      end
+
+    managed_opts = %{
+      ssl: eff_ssl_mode != :disable,
+      ssl_mode: eff_ssl_mode,
+      safety_mode: SafeMode.normalize_mode(modal.safety_mode),
+      environment: ConnectionEnv.normalize(modal.environment)
+    }
+
+    cacert = String.trim(to_string(modal.cacertfile || ""))
+
+    managed_opts =
+      if cacert != "", do: Map.put(managed_opts, :cacertfile, cacert), else: managed_opts
+
+    extra_options =
+      if eff_ssl_mode == :disable do
+        Map.drop(modal.extra_options || %{}, [:ssl_opts, "ssl_opts"])
+      else
+        modal.extra_options || %{}
+      end
+
+    extra_options =
+      if modal.ssh_mode == :manual do
+        Map.drop(extra_options, [:strict_host_key, "strict_host_key"])
+      else
+        extra_options
+      end
+
     %ConnectionProfile{
       id: modal.id || "conn_" <> Integer.to_string(System.unique_integer([:positive])),
       name: name,
@@ -248,11 +333,7 @@ defmodule Strata.UI.Components.ConnectionModal do
       ssh_profile_id: ssh_profile_id,
       ssh: ssh,
       auto_connect: modal.auto_connect == true,
-      options: %{
-        ssl: modal.ssl,
-        safety_mode: SafeMode.normalize_mode(modal.safety_mode),
-        environment: ConnectionEnv.normalize(modal.environment)
-      }
+      options: Map.merge(extra_options, managed_opts)
     }
   end
 
@@ -262,11 +343,24 @@ defmodule Strata.UI.Components.ConnectionModal do
   def visible_fields(%__MODULE__{driver: :sqlite}),
     do: [:name, :driver, :database, :auto_connect, :safety_mode, :environment] ++ @button_fields
 
-  def visible_fields(%__MODULE__{ssh_mode: :manual}),
-    do: @base_fields ++ @manual_ssh_fields ++ @button_fields
+  def visible_fields(%__MODULE__{} = modal) do
+    base =
+      if modal.ssl_mode in [:verify_ca, :verify_full] do
+        List.insert_at(
+          @base_fields,
+          Enum.find_index(@base_fields, &(&1 == :ssl_mode)) + 1,
+          :cacertfile
+        )
+      else
+        @base_fields
+      end
 
-  def visible_fields(%__MODULE__{}),
-    do: @base_fields ++ @button_fields
+    if modal.ssh_mode == :manual do
+      base ++ @manual_ssh_fields ++ @button_fields
+    else
+      base ++ @button_fields
+    end
+  end
 
   def visible_fields(:sqlite),
     do: [:name, :driver, :database, :auto_connect, :safety_mode, :environment] ++ @button_fields
@@ -317,10 +411,27 @@ defmodule Strata.UI.Components.ConnectionModal do
     cycle_driver(modal, -1)
   end
 
-  # SSL mode toggle
-  def handle_key(%__MODULE__{focused_field: :ssl} = modal, key)
+  # SSL mode cycling: Disabled -> Require -> Verify CA -> Verify Full
+  def handle_key(%__MODULE__{focused_field: :ssl_mode} = modal, key)
       when key in [:space, " ", :enter, :right, :left] do
-    %{modal | ssl: not modal.ssl}
+    modes = Strata.Adapter.ssl_modes()
+    current = Strata.Adapter.normalize_ssl_mode(modal.ssl_mode)
+    idx = Enum.find_index(modes, &(&1 == current)) || 0
+    delta = if key == :left, do: -1, else: 1
+    next = Enum.at(modes, rem(idx + delta + length(modes), length(modes)))
+
+    %{
+      modal
+      | ssl_mode: next,
+        ssl: next != :disable,
+        extra_options: Map.drop(modal.extra_options || %{}, [:ssl_opts, "ssl_opts"])
+    }
+  end
+
+  # SSH strict host key verification toggle
+  def handle_key(%__MODULE__{focused_field: :ssh_strict_host_key} = modal, key)
+      when key in [:space, " ", :enter, :right, :left] do
+    %{modal | ssh_strict_host_key: not modal.ssh_strict_host_key}
   end
 
   # Auto-connect on startup toggle
@@ -627,6 +738,17 @@ defmodule Strata.UI.Components.ConnectionModal do
   def apply_dropdown_selection(%__MODULE__{} = modal, :driver, driver)
       when driver in @drivers do
     ConnectionURI.apply_driver(modal, driver)
+  end
+
+  def apply_dropdown_selection(%__MODULE__{} = modal, :ssl_mode, mode) do
+    norm = Strata.Adapter.normalize_ssl_mode(mode)
+
+    %{
+      modal
+      | ssl_mode: norm,
+        ssl: norm != :disable,
+        extra_options: Map.drop(modal.extra_options || %{}, [:ssl_opts, "ssl_opts"])
+    }
   end
 
   def apply_dropdown_selection(%__MODULE__{} = modal, :safety_mode, mode) do

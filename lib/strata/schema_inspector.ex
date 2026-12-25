@@ -32,7 +32,8 @@ defmodule Strata.SchemaInspector do
     driver = Strata.Adapter.normalize_driver(profile.driver)
     expanded? = Keyword.get(opts, :expanded?, true)
     schema_entries = fetch_schemas_and_tables(worker, driver, profile)
-    children = build_tree_children(profile.id, schema_entries)
+    default_schema = if driver == :mysql, do: blank_to_nil(profile.database), else: nil
+    children = build_tree_children(profile.id, schema_entries, default_schema: default_schema)
 
     %{
       id: profile.id,
@@ -141,7 +142,9 @@ defmodule Strata.SchemaInspector do
   the connection when only one schema exists, and groups into schema folders when
   multiple schemas are present.
   """
-  def build_tree_children(profile_id, [{schema_name, objects}]) do
+  def build_tree_children(profile_id, schema_entries, opts \\ [])
+
+  def build_tree_children(profile_id, [{schema_name, objects}], _opts) do
     case build_table_nodes(profile_id, schema_name, objects) do
       [] ->
         [
@@ -160,18 +163,29 @@ defmodule Strata.SchemaInspector do
     end
   end
 
-  def build_tree_children(profile_id, schema_entries) when is_list(schema_entries) do
+  def build_tree_children(profile_id, schema_entries, opts) when is_list(schema_entries) do
+    default_schema = Keyword.get(opts, :default_schema)
+
     Enum.map(schema_entries, fn {schema_name, objects} ->
       %{
         id: "#{profile_id}_schema_#{schema_name}",
         label: schema_name,
         type: :schema,
         schema: schema_name,
-        expanded?: schema_name in ["public", "main"],
+        expanded?:
+          schema_name in ["public", "main"] or
+            (default_schema != nil and schema_name == default_schema),
         children: build_table_nodes(profile_id, schema_name, objects)
       }
     end)
   end
+
+  defp blank_to_nil(s) when is_binary(s) do
+    trimmed = String.trim(s)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp blank_to_nil(_), do: nil
 
   defp build_table_nodes(profile_id, schema_name, objects) do
     objects
@@ -215,15 +229,21 @@ defmodule Strata.SchemaInspector do
 
   defp fetch_schemas_and_tables(worker, :postgres, _profile) do
     sql = """
-    SELECT s.schema_name, t.table_name, t.table_type
-    FROM information_schema.schemata s
-    LEFT JOIN information_schema.tables t
-      ON t.table_schema = s.schema_name
-     AND t.table_type IN ('BASE TABLE', 'VIEW')
-    WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-      AND s.schema_name NOT LIKE 'pg_temp%'
-      AND s.schema_name NOT LIKE 'pg_toast_temp%'
-    ORDER BY s.schema_name, t.table_name;
+    SELECT ns.nspname AS schema_name,
+           cl.relname AS table_name,
+           CASE cl.relkind
+             WHEN 'v' THEN 'VIEW'
+             WHEN 'm' THEN 'VIEW'
+             ELSE 'BASE TABLE'
+           END AS table_type
+    FROM pg_catalog.pg_namespace ns
+    LEFT JOIN pg_catalog.pg_class cl
+      ON cl.relnamespace = ns.oid
+     AND cl.relkind IN ('r', 'p', 'v', 'm')
+    WHERE ns.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+      AND ns.nspname NOT LIKE 'pg_temp%'
+      AND ns.nspname NOT LIKE 'pg_toast_temp%'
+    ORDER BY ns.nspname, cl.relname;
     """
 
     case ConnectionWorker.execute_query(worker, sql) do
@@ -253,25 +273,36 @@ defmodule Strata.SchemaInspector do
   end
 
   defp fetch_schemas_and_tables(worker, :mysql, profile) do
-    [schema_name | _] = list_schemas_for_driver(worker, :mysql, profile)
-
     sql = """
-    SELECT table_name, table_type
-    FROM information_schema.tables
-    WHERE table_schema = DATABASE() AND table_type IN ('BASE TABLE', 'VIEW')
-    ORDER BY table_name;
+    SELECT s.schema_name, t.table_name, t.table_type
+    FROM information_schema.schemata s
+    LEFT JOIN information_schema.tables t
+      ON t.table_schema = s.schema_name
+     AND t.table_type IN ('BASE TABLE', 'VIEW')
+    WHERE s.schema_name NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+    ORDER BY s.schema_name, t.table_name;
     """
 
-    objs =
-      case ConnectionWorker.execute_query(worker, sql) do
-        {:ok, %{rows: rows}} ->
-          Enum.map(rows, fn [tbl, ttype] -> {to_string(tbl), normalize_object_type(ttype)} end)
+    case ConnectionWorker.execute_query(worker, sql) do
+      {:ok, %{rows: rows}} when rows != [] ->
+        rows
+        |> Enum.group_by(fn [s | _] -> to_string(s) end)
+        |> Enum.sort_by(fn {schema_name, _} -> schema_name end)
+        |> Enum.map(fn {schema_name, schema_rows} ->
+          objs =
+            schema_rows
+            |> Enum.reject(fn [_s, tbl, _type] -> is_nil(tbl) end)
+            |> Enum.map(fn [_s, tbl, ttype] ->
+              {to_string(tbl), normalize_object_type(ttype)}
+            end)
 
-        _ ->
-          []
-      end
+          {schema_name, objs}
+        end)
 
-    [{schema_name, objs}]
+      _ ->
+        [schema_name | _] = list_schemas_for_driver(worker, :mysql, profile)
+        [{schema_name, []}]
+    end
   end
 
   defp fetch_schemas_and_tables(worker, :sqlite, _profile) do

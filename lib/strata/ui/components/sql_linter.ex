@@ -404,15 +404,8 @@ defmodule Strata.UI.Components.SQLLinter do
 
   defp line_of_match(text, token) do
     case :binary.match(text, token) do
-      {pos, _} ->
-        text
-        |> binary_part(0, pos)
-        |> String.split("\n")
-        |> length()
-        |> Kernel.-(1)
-
-      :nomatch ->
-        0
+      {pos, _} -> length(:binary.matches(binary_part(text, 0, pos), "\n"))
+      :nomatch -> 0
     end
   end
 

@@ -139,8 +139,31 @@ defmodule Strata.UI.Components.SidebarTest do
 
     test "qualify_table quotes schema and table per driver" do
       assert Sidebar.qualify_table(:postgres, "users", "analytics") == ~s("analytics"."users")
-      assert Sidebar.qualify_table(:mysql, "users", "mydb") == "`users`"
+      assert Sidebar.qualify_table(:mysql, "users", "mydb") == "`mydb`.`users`"
       assert Sidebar.qualify_table(:sqlite, "users", "main") == ~s("users")
+    end
+
+    test "estimated_count_query builds catalog estimates for Postgres/MySQL and exact-only for SQLite" do
+      {pg_sql, pg_params} =
+        Strata.UI.Components.Sidebar.Queries.estimated_count_query(:postgres, "orders", nil)
+
+      assert pg_sql =~ "pg_catalog.pg_class"
+      assert pg_sql =~ "reltuples"
+      assert pg_params == ["public", "orders"]
+
+      {my_sql, my_params} =
+        Strata.UI.Components.Sidebar.Queries.estimated_count_query(:mysql, "orders", "", "shop")
+
+      assert my_sql =~ "information_schema.tables"
+      assert my_sql =~ "TABLE_ROWS"
+      assert my_params == ["shop", "orders"]
+
+      assert nil ==
+               Strata.UI.Components.Sidebar.Queries.estimated_count_query(
+                 :sqlite,
+                 "orders",
+                 "main"
+               )
     end
 
     test "collapses and expands all tree nodes with c and o keys", %{app: app} do

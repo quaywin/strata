@@ -244,12 +244,14 @@ defmodule Strata.UI.Handlers.Watch do
             else: Map.get(tab, :watch_timer)
 
         caller = self()
-        sql = build_watch_sql(tab, profile)
         watch_limit = Map.get(tab, :watch_limit, 100) || 100
+        watch_query = build_watch_query(tab, profile, watch_limit)
 
-        if profile && is_binary(sql) && sql != "" do
+        if profile && watch_query != nil do
+          {sql, params} = watch_query
+
           TaskRunner.start(fn ->
-            res = Strata.Core.QueryService.execute_paginated(profile, sql, watch_limit)
+            res = execute_watch_query(tab, profile, watch_limit, sql, params)
             send(caller, {:watch_result_loaded, tab_id, res})
           end)
 
@@ -403,22 +405,94 @@ defmodule Strata.UI.Handlers.Watch do
     |> String.slice(0, 60)
   end
 
-  defp build_watch_sql(%{kind: :query} = tab, _profile) do
-    String.trim(Map.get(tab, :executed_sql) || Map.get(tab, :content) || "")
+  defp execute_watch_query(%{kind: :table} = tab, profile, watch_limit, sql, params) do
+    filter = Map.get(tab, :active_filter)
+    grid = Map.get(tab, :datagrid_state)
+    cols = (grid && grid.columns) || []
+
+    cond do
+      is_map(filter) and Map.has_key?(filter, :mode) and cols != [] ->
+        Strata.UI.Handlers.FilterQuery.execute_filter_page(
+          profile,
+          Map.get(tab, :schema),
+          Map.get(tab, :table_name),
+          cols,
+          filter,
+          batch_size: watch_limit,
+          offset: 0,
+          order_by: grid && grid.sort_by,
+          sample_row: (grid && List.first(grid.rows)) || []
+        )
+
+      params != [] ->
+        run_bounded_query(profile, sql, params, watch_limit)
+
+      true ->
+        Strata.Core.QueryService.execute_paginated(profile, sql, watch_limit)
+    end
   end
 
-  defp build_watch_sql(%{kind: :table} = tab, %ConnectionProfile{} = profile) do
+  defp execute_watch_query(_tab, profile, watch_limit, sql, []) do
+    Strata.Core.QueryService.execute_paginated(profile, sql, watch_limit)
+  end
+
+  defp execute_watch_query(_tab, profile, watch_limit, sql, params) do
+    run_bounded_query(profile, sql, params, watch_limit)
+  end
+
+  defp run_bounded_query(profile, sql, params, watch_limit) do
+    case Strata.ConnectionWorker.execute_query_for_profile(profile, sql, params) do
+      {:ok, %{columns: cols, rows: rows}} ->
+        has_more? = length(rows) > watch_limit
+        {:ok, %{columns: cols, rows: Enum.take(rows, watch_limit), has_more: has_more?}}
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def build_watch_query(%{kind: :query} = tab, _profile, _watch_limit) do
+    sql = String.trim(Map.get(tab, :executed_sql) || Map.get(tab, :content) || "")
+    if sql == "", do: nil, else: {sql, []}
+  end
+
+  def build_watch_query(%{kind: :table} = tab, %ConnectionProfile{} = profile, watch_limit) do
     tbl = Map.get(tab, :table_name)
     schema = Map.get(tab, :schema)
     qualified = Sidebar.qualify_table(profile.driver, tbl, schema)
     filter = Map.get(tab, :active_filter)
+    grid = Map.get(tab, :datagrid_state)
+    cols = (grid && grid.columns) || []
+    sort_by = grid && grid.sort_by
+    sample_row = (grid && List.first(grid.rows)) || []
 
-    if is_map(filter) and is_binary(Map.get(filter, :where_clause)) do
-      "SELECT * FROM #{qualified} WHERE #{filter.where_clause}"
-    else
-      "SELECT * FROM #{qualified}"
+    cond do
+      is_map(filter) and is_binary(Map.get(filter, :where_clause)) ->
+        {"SELECT * FROM #{qualified} WHERE #{filter.where_clause}", []}
+
+      is_map(filter) and Map.has_key?(filter, :mode) and cols != [] ->
+        col_types = Strata.QueryBuilder.column_type_map(profile.id, schema, tbl)
+
+        case Strata.QueryBuilder.build_filter_select(
+               profile.driver,
+               qualified,
+               cols,
+               filter,
+               order_by: sort_by,
+               limit: watch_limit + 1,
+               offset: 0,
+               sample_row: sample_row,
+               column_types: col_types
+             ) do
+          {:ok, {sql, params}} -> {sql, params}
+          _ -> {"SELECT * FROM #{qualified}", []}
+        end
+
+      true ->
+        {"SELECT * FROM #{qualified}", []}
     end
   end
 
-  defp build_watch_sql(_, _), do: nil
+  def build_watch_query(_, _, _), do: nil
 end

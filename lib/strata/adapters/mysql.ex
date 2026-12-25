@@ -85,10 +85,21 @@ defmodule Strata.Adapter.MySQL do
 
   @doc false
   def mysql_opts(%ConnectionProfile{} = profile, host, port, extra_opts \\ []) do
+    raw_opts = profile.options || %{}
+    ssl_opt = Strata.Adapter.resolve_ssl_option(raw_opts)
+
     profile_opts =
-      profile.options
-      |> Kernel.||(%{})
-      |> Map.drop([:safety_mode, :environment])
+      raw_opts
+      |> Map.drop([
+        :safety_mode,
+        :environment,
+        :ssl,
+        :ssl_opts,
+        :ssl_mode,
+        :cacertfile,
+        :query_timeout,
+        :strict_host_key
+      ])
       |> Map.to_list()
 
     base = [
@@ -96,7 +107,8 @@ defmodule Strata.Adapter.MySQL do
       port: port || default_port(),
       username: profile.username || "root",
       password: profile.password || "",
-      database: profile.database
+      database: profile.database,
+      ssl: ssl_opt
     ]
 
     (base ++ profile_opts)
@@ -108,36 +120,90 @@ defmodule Strata.Adapter.MySQL do
 
   @impl true
   def execute_transaction(conn, statements) when is_pid(conn) and is_list(statements) do
-    Strata.Adapter.run_db_transaction(MyXQL, conn, statements)
+    execute_transaction(conn, statements, [])
+  end
+
+  @impl true
+  def execute_transaction(conn, statements, opts)
+      when is_pid(conn) and is_list(statements) and is_list(opts) do
+    Strata.Adapter.run_db_transaction(MyXQL, conn, statements, opts)
   end
 
   @impl true
   def execute_query(conn, sql, params) when is_pid(conn) do
-    case MyXQL.query(conn, sql, params) do
-      {:ok, %MyXQL.Result{columns: cols, rows: rows}} ->
-        str_cols = Enum.map(cols, &to_string/1)
-        {:ok, %{columns: str_cols, rows: rows}}
+    execute_query(conn, sql, params, [])
+  end
+
+  @impl true
+  def execute_query(conn, sql, params, opts) when is_pid(conn) and is_list(opts) do
+    q_opts =
+      case Keyword.get(opts, :timeout) do
+        t when is_integer(t) and t > 0 -> [timeout: t]
+        _ -> []
+      end
+
+    case MyXQL.query(conn, sql, params, q_opts) do
+      {:ok, %MyXQL.Result{} = result} ->
+        {:ok, format_result(result)}
+
+      {:error, %MyXQL.Error{mysql: %{code: 1295}}} when params == [] ->
+        case MyXQL.query(conn, sql, [], Keyword.put(q_opts, :query_type, :text)) do
+          {:ok, %MyXQL.Result{} = result} -> {:ok, format_result(result)}
+          {:error, reason} -> {:error, reason}
+        end
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  @impl true
-  def list_schemas(_conn) do
-    ["public"]
+  @doc false
+  def format_result(%MyXQL.Result{columns: cols, rows: rows, num_rows: num_rows}) do
+    str_cols = if is_list(cols), do: Enum.map(cols, &to_string/1), else: []
+    safe_rows = if is_list(rows), do: rows, else: []
+    %{columns: str_cols, rows: safe_rows, num_rows: num_rows || length(safe_rows)}
   end
 
   @impl true
-  def list_tables(conn, _schema) when is_pid(conn) do
+  def list_schemas(conn) when is_pid(conn) do
     sql = """
-    SELECT table_name
-    FROM information_schema.tables
-    WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
-    ORDER BY table_name;
+    SELECT schema_name
+    FROM information_schema.schemata
+    WHERE schema_name NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+    ORDER BY schema_name;
     """
 
     case execute_query(conn, sql, []) do
+      {:ok, %{rows: rows}} when rows != [] ->
+        Enum.map(rows, fn [s] -> to_string(s) end)
+
+      _ ->
+        ["public"]
+    end
+  end
+
+  def list_schemas(_conn), do: ["public"]
+
+  @impl true
+  def list_tables(conn, schema) when is_pid(conn) do
+    {sql, params} =
+      if is_binary(schema) and schema != "" do
+        {"""
+         SELECT table_name
+         FROM information_schema.tables
+         WHERE table_schema = ? AND table_type IN ('BASE TABLE', 'VIEW')
+         ORDER BY table_name;
+         """, [schema]}
+      else
+        {"""
+         SELECT table_name
+         FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_type IN ('BASE TABLE', 'VIEW')
+         ORDER BY table_name;
+         """, []}
+      end
+
+    case execute_query(conn, sql, params) do
       {:ok, %{rows: rows}} ->
         Enum.map(rows, fn [tbl] -> to_string(tbl) end)
 

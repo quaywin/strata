@@ -31,21 +31,34 @@ defmodule Strata.ConnectionWorker do
   end
 
   @doc """
+  Returns the effective query timeout in milliseconds for `profile` (default `30_000`).
+  """
+  @spec query_timeout_ms(ConnectionProfile.t() | map() | nil) :: pos_integer()
+  def query_timeout_ms(%{options: opts}) when is_map(opts) do
+    raw = Map.get(opts, :query_timeout) || Map.get(opts, :timeout)
+    if is_integer(raw) and raw > 0, do: raw, else: 30_000
+  end
+
+  def query_timeout_ms(_), do: 30_000
+
+  @doc """
   Executes a SQL query using the supervised persistent ConnectionWorker for `profile`.
   Falls back to a transient worker if `ConnectionSupervisor` is not started.
   """
   def execute_query_for_profile(%ConnectionProfile{} = profile, sql, params \\ [])
       when is_binary(sql) do
+    call_timeout = query_timeout_ms(profile) + 2_000
+
     if Process.whereis(ConnectionSupervisor) && Process.whereis(Strata.ConnectionRegistry) do
       case ConnectionSupervisor.get_or_start_worker(profile) do
         {:ok, pid} ->
-          execute_query(pid, sql, params)
+          execute_query(pid, sql, params, call_timeout)
 
         {:error, reason} ->
           {:error, reason}
       end
     else
-      with_transient_worker(profile, fn pid -> execute_query(pid, sql, params) end)
+      with_transient_worker(profile, fn pid -> execute_query(pid, sql, params, call_timeout) end)
     end
   end
 
@@ -168,7 +181,9 @@ defmodule Strata.ConnectionWorker do
           {:ok, non_neg_integer()} | {:error, term()}
   def execute_transaction_for_profile(%ConnectionProfile{} = profile, statements)
       when is_list(statements) do
-    case with_worker(profile, fn pid -> execute_transaction(pid, statements) end) do
+    call_timeout = query_timeout_ms(profile) + 2_000
+
+    case with_worker(profile, fn pid -> execute_transaction(pid, statements, call_timeout) end) do
       {:ok, result} -> result
       {:error, reason} -> {:error, reason}
     end
@@ -435,14 +450,18 @@ defmodule Strata.ConnectionWorker do
     driver = state.driver
     adapter = Map.get(state, :adapter) || Strata.Adapter.for_driver(driver)
     conn = state.conn
+    q_timeout = query_timeout_ms(Map.get(state, :profile))
 
     {_pid, mon_ref} =
       spawn_monitor(fn ->
         res =
           try do
             case op do
-              {:query, sql, params} -> run_query(driver, conn, sql, params)
-              {:transaction, statements} -> run_transaction(adapter, driver, conn, statements)
+              {:query, sql, params} ->
+                run_query(driver, conn, sql, params, timeout: q_timeout)
+
+              {:transaction, statements} ->
+                run_transaction(adapter, driver, conn, statements, timeout: q_timeout)
             end
           rescue
             e -> {:error, e}
@@ -459,29 +478,34 @@ defmodule Strata.ConnectionWorker do
     %{state | in_flight: in_flight, sqlite_busy?: sqlite_busy?}
   end
 
-  defp run_transaction(_adapter, _driver, _conn, []), do: {:ok, 0}
+  defp run_transaction(_adapter, _driver, _conn, [], _opts), do: {:ok, 0}
 
-  defp run_transaction(adapter, driver, conn, statements) do
-    if Code.ensure_loaded?(adapter) and function_exported?(adapter, :execute_transaction, 2) do
-      adapter.execute_transaction(conn, statements)
-    else
-      with {:ok, _} <- run_query(driver, conn, "BEGIN", []),
-           :ok <- run_transaction_steps(driver, conn, statements),
-           {:ok, _} <- run_query(driver, conn, "COMMIT", []) do
-        {:ok, length(statements)}
-      else
-        {:error, reason} ->
-          _ = run_query(driver, conn, "ROLLBACK", [])
-          {:error, reason}
-      end
+  defp run_transaction(adapter, driver, conn, statements, opts) do
+    cond do
+      Code.ensure_loaded?(adapter) and function_exported?(adapter, :execute_transaction, 3) ->
+        adapter.execute_transaction(conn, statements, opts)
+
+      Code.ensure_loaded?(adapter) and function_exported?(adapter, :execute_transaction, 2) ->
+        adapter.execute_transaction(conn, statements)
+
+      true ->
+        with {:ok, _} <- run_query(driver, conn, "BEGIN", [], opts),
+             :ok <- run_transaction_steps(driver, conn, statements, opts),
+             {:ok, _} <- run_query(driver, conn, "COMMIT", [], opts) do
+          {:ok, length(statements)}
+        else
+          {:error, reason} ->
+            _ = run_query(driver, conn, "ROLLBACK", [], opts)
+            {:error, reason}
+        end
     end
   end
 
-  defp run_transaction_steps(_driver, _conn, []), do: :ok
+  defp run_transaction_steps(_driver, _conn, [], _opts), do: :ok
 
-  defp run_transaction_steps(driver, conn, [{sql, params} | rest]) do
-    case run_query(driver, conn, sql, params) do
-      {:ok, _res} -> run_transaction_steps(driver, conn, rest)
+  defp run_transaction_steps(driver, conn, [{sql, params} | rest], opts) do
+    case run_query(driver, conn, sql, params, opts) do
+      {:ok, _res} -> run_transaction_steps(driver, conn, rest, opts)
       {:error, reason} -> {:error, reason}
     end
   end
@@ -738,6 +762,10 @@ defmodule Strata.ConnectionWorker do
       SSHTunnel.stop(state.tunnel_pid)
     end
 
+    if channel == :query do
+      Strata.DataStore.delete_backend_pid(state.profile.id)
+    end
+
     broadcast_status(channel, state.profile.id, :connecting)
 
     case connect_db(state.profile, channel) do
@@ -875,7 +903,11 @@ defmodule Strata.ConnectionWorker do
         port: Map.get(ssh, :port) || 22,
         username: blank_to_nil(Map.get(ssh, :username)),
         password: blank_to_nil(Map.get(ssh, :password)),
-        identity_file: blank_to_nil(Map.get(ssh, :identity_file))
+        identity_file: blank_to_nil(Map.get(ssh, :identity_file)),
+        passphrase: blank_to_nil(Map.get(ssh, :passphrase)),
+        strict_host_key:
+          Map.get(ssh, :strict_host_key) == true or
+            Map.get(profile.options || %{}, :strict_host_key) == true
       }
 
       connect_via_ssh_profile(ssh_profile, profile, driver, shared_tunnel?)
@@ -907,6 +939,13 @@ defmodule Strata.ConnectionWorker do
     target_host = profile.host || "localhost"
     target_port = profile.port || Strata.Adapter.default_port(driver)
     resolved_ssh = EnvResolver.resolve_ssh_profile(ssh_profile)
+
+    resolved_ssh =
+      if Map.get(profile.options || %{}, :strict_host_key) == true do
+        %{resolved_ssh | strict_host_key: true}
+      else
+        resolved_ssh
+      end
 
     tunnel_res =
       if shared_tunnel? do
@@ -942,9 +981,14 @@ defmodule Strata.ConnectionWorker do
 
   defp blank_to_nil(val), do: val
 
-  defp run_query(driver, conn, sql, params) do
+  defp run_query(driver, conn, sql, params, opts) do
     adapter = Strata.Adapter.for_driver(driver)
-    adapter.execute_query(conn, sql, params)
+
+    if Code.ensure_loaded?(adapter) and function_exported?(adapter, :execute_query, 4) do
+      adapter.execute_query(conn, sql, params, opts)
+    else
+      adapter.execute_query(conn, sql, params)
+    end
   end
 
   defp close_db(_driver, nil), do: :ok

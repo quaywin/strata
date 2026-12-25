@@ -60,67 +60,86 @@ defmodule Strata.UI.Components.SQLCompleter do
   def statement_at_cursor(content, {row, col}) when is_binary(content) do
     lines = String.split(content, "\n")
     clamped_row = max(0, min(length(lines) - 1, row))
+    cur_line = Enum.at(lines, clamped_row, "")
+    clamped_col = max(0, min(String.length(cur_line), col))
 
-    cursor_offset =
+    cursor_byte_offset =
       lines
       |> Enum.take(clamped_row)
-      |> Enum.reduce(0, fn line, acc -> acc + String.length(line) + 1 end)
-      |> Kernel.+(max(0, min(String.length(Enum.at(lines, clamped_row, "")), col)))
+      |> Enum.reduce(0, fn line, acc -> acc + byte_size(line) + 1 end)
+      |> Kernel.+(byte_size(String.slice(cur_line, 0, clamped_col)))
 
-    boundaries = semicolon_positions(content)
+    boundaries = semicolon_positions_bytes(content)
 
     start_pos =
       boundaries
-      |> Enum.filter(&(&1 < cursor_offset))
-      |> List.last()
-      |> case do
-        nil -> 0
-        idx -> idx + 1
-      end
+      |> Enum.reduce_while(0, fn idx, acc ->
+        if idx < cursor_byte_offset, do: {:cont, idx + 1}, else: {:halt, acc}
+      end)
 
     end_pos =
-      boundaries
-      |> Enum.find(&(&1 >= cursor_offset))
-      |> case do
-        nil -> String.length(content)
-        idx -> idx
-      end
+      Enum.find(boundaries, byte_size(content), &(&1 >= cursor_byte_offset))
 
-    stmt = String.slice(content, start_pos, max(0, end_pos - start_pos))
-    before = String.slice(content, start_pos, max(0, cursor_offset - start_pos))
+    stmt = binary_part(content, start_pos, max(0, end_pos - start_pos))
+    before = binary_part(content, start_pos, max(0, cursor_byte_offset - start_pos))
     {stmt, before}
   end
 
   def statement_at_cursor(_, _), do: {"", ""}
 
-  defp semicolon_positions(text) do
-    text
-    |> String.graphemes()
-    |> Enum.with_index()
-    |> Enum.reduce({[], false, false}, fn {ch, idx}, {acc, in_quote?, in_line_comment?} ->
-      cond do
-        in_line_comment? and ch == "\n" ->
-          {acc, in_quote?, false}
-
-        in_line_comment? ->
-          {acc, in_quote?, true}
-
-        not in_quote? and ch == "-" and String.at(text, idx + 1) == "-" ->
-          {acc, false, true}
-
-        ch == "'" ->
-          {acc, not in_quote?, false}
-
-        not in_quote? and ch == ";" ->
-          {[idx | acc], false, false}
-
-        true ->
-          {acc, in_quote?, false}
-      end
-    end)
-    |> elem(0)
-    |> Enum.reverse()
+  defp semicolon_positions_bytes(text) do
+    do_semicolon_positions(text, 0, [], :code)
   end
+
+  defp do_semicolon_positions(<<>>, _idx, acc, _mode), do: Enum.reverse(acc)
+
+  defp do_semicolon_positions(<<?\n, rest::binary>>, idx, acc, :line_comment),
+    do: do_semicolon_positions(rest, idx + 1, acc, :code)
+
+  defp do_semicolon_positions(<<_b, rest::binary>>, idx, acc, :line_comment),
+    do: do_semicolon_positions(rest, idx + 1, acc, :line_comment)
+
+  defp do_semicolon_positions(<<"*/", rest::binary>>, idx, acc, :block_comment),
+    do: do_semicolon_positions(rest, idx + 2, acc, :code)
+
+  defp do_semicolon_positions(<<_b, rest::binary>>, idx, acc, :block_comment),
+    do: do_semicolon_positions(rest, idx + 1, acc, :block_comment)
+
+  defp do_semicolon_positions(<<"''", rest::binary>>, idx, acc, :single_quote),
+    do: do_semicolon_positions(rest, idx + 2, acc, :single_quote)
+
+  defp do_semicolon_positions(<<?', rest::binary>>, idx, acc, :single_quote),
+    do: do_semicolon_positions(rest, idx + 1, acc, :code)
+
+  defp do_semicolon_positions(<<_b, rest::binary>>, idx, acc, :single_quote),
+    do: do_semicolon_positions(rest, idx + 1, acc, :single_quote)
+
+  defp do_semicolon_positions(<<"\"\"", rest::binary>>, idx, acc, :double_quote),
+    do: do_semicolon_positions(rest, idx + 2, acc, :double_quote)
+
+  defp do_semicolon_positions(<<?", rest::binary>>, idx, acc, :double_quote),
+    do: do_semicolon_positions(rest, idx + 1, acc, :code)
+
+  defp do_semicolon_positions(<<_b, rest::binary>>, idx, acc, :double_quote),
+    do: do_semicolon_positions(rest, idx + 1, acc, :double_quote)
+
+  defp do_semicolon_positions(<<"--", rest::binary>>, idx, acc, :code),
+    do: do_semicolon_positions(rest, idx + 2, acc, :line_comment)
+
+  defp do_semicolon_positions(<<"/*", rest::binary>>, idx, acc, :code),
+    do: do_semicolon_positions(rest, idx + 2, acc, :block_comment)
+
+  defp do_semicolon_positions(<<?', rest::binary>>, idx, acc, :code),
+    do: do_semicolon_positions(rest, idx + 1, acc, :single_quote)
+
+  defp do_semicolon_positions(<<?", rest::binary>>, idx, acc, :code),
+    do: do_semicolon_positions(rest, idx + 1, acc, :double_quote)
+
+  defp do_semicolon_positions(<<?;, rest::binary>>, idx, acc, :code),
+    do: do_semicolon_positions(rest, idx + 1, [idx | acc], :code)
+
+  defp do_semicolon_positions(<<_b, rest::binary>>, idx, acc, :code),
+    do: do_semicolon_positions(rest, idx + 1, acc, :code)
 
   @doc """
   Extracts table names from all sidebar tree nodes (including collapsed branches).
@@ -170,26 +189,29 @@ defmodule Strata.UI.Components.SQLCompleter do
     # Also capture simple comma-joined tables inside FROM ... (until next clause keyword)
     from_block_regex = ~r/\bFROM\s+([^;]+?)(?=\b(?:WHERE|GROUP|ORDER|HAVING|LIMIT|UNION|SET|$))/is
 
-    Regex.scan(from_block_regex, sql)
-    |> Enum.reduce({tbls, aliases}, fn [_, block], acc ->
-      block
-      |> String.split(",")
-      |> Enum.drop(1)
-      |> Enum.reduce(acc, fn part, {t_acc, a_acc} ->
-        case Regex.run(
-               ~r/^\s*(?:[a-zA-Z0-9_"]+\.)?("?[a-zA-Z0-9_]+"?)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?/i,
-               part
-             ) do
-          [_, raw_tbl | rest] ->
-            tbl = String.replace(raw_tbl, "\"", "")
-            raw_alias = List.first(rest)
-            add_table_ref(t_acc, a_acc, tbl, raw_alias)
+    {rev_tbls, aliases} =
+      Regex.scan(from_block_regex, sql)
+      |> Enum.reduce({tbls, aliases}, fn [_, block], acc ->
+        block
+        |> String.split(",")
+        |> Enum.drop(1)
+        |> Enum.reduce(acc, fn part, {t_acc, a_acc} ->
+          case Regex.run(
+                 ~r/^\s*(?:[a-zA-Z0-9_"]+\.)?("?[a-zA-Z0-9_]+"?)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?/i,
+                 part
+               ) do
+            [_, raw_tbl | rest] ->
+              tbl = String.replace(raw_tbl, "\"", "")
+              raw_alias = List.first(rest)
+              add_table_ref(t_acc, a_acc, tbl, raw_alias)
 
-          _ ->
-            {t_acc, a_acc}
-        end
+            _ ->
+              {t_acc, a_acc}
+          end
+        end)
       end)
-    end)
+
+    {Enum.reverse(rev_tbls), aliases}
   end
 
   def extract_table_refs(_), do: {[], %{}}
@@ -202,7 +224,7 @@ defmodule Strata.UI.Components.SQLCompleter do
     if MapSet.member?(@non_alias_keywords, up_tbl) do
       {tbls, aliases}
     else
-      new_tbls = if tbl in tbls, do: tbls, else: tbls ++ [tbl]
+      new_tbls = if tbl in tbls, do: tbls, else: [tbl | tbls]
 
       new_aliases =
         if is_binary(raw_alias) and raw_alias != "" and
@@ -329,10 +351,16 @@ defmodule Strata.UI.Components.SQLCompleter do
     allow_empty? = Keyword.get(opts, :allow_empty_prefix, false)
 
     {stmt_sql, before_cursor} =
-      if is_tuple(cursor) and full_sql != "" do
-        statement_at_cursor(full_sql, cursor)
-      else
-        {full_sql, full_sql}
+      case {Keyword.get(opts, :stmt_sql), Keyword.get(opts, :before_cursor)} do
+        {s, b} when is_binary(s) and is_binary(b) ->
+          {s, b}
+
+        _ ->
+          if is_tuple(cursor) and full_sql != "" do
+            statement_at_cursor(full_sql, cursor)
+          else
+            {full_sql, full_sql}
+          end
       end
 
     tables = (extract_tables(sidebar_nodes) ++ extract_cte_names(stmt_sql)) |> Enum.uniq()

@@ -119,8 +119,45 @@ defmodule Strata.UI.Components.ExportModalTest do
       rows = [["1", "Alice"], ["2", "Bob"]]
 
       sql = ExportModal.format_export(modal, cols, rows, table_name: "users")
-      assert sql =~ "INSERT INTO users (id, name) VALUES ('1', 'Alice');"
-      assert sql =~ "INSERT INTO users (id, name) VALUES ('2', 'Bob');"
+      assert sql =~ ~s|INSERT INTO "users" ("id", "name") VALUES ('1', 'Alice');|
+      assert sql =~ ~s|INSERT INTO "users" ("id", "name") VALUES ('2', 'Bob');|
+
+      mysql_sql =
+        ExportModal.format_export(modal, ["order", "group"], [["a", 1]],
+          table_name: "order",
+          driver: :mysql
+        )
+
+      assert mysql_sql == "INSERT INTO `order` (`order`, `group`) VALUES ('a', 1);\n"
+    end
+
+    test "exports JSONB maps, lists, raw UUID binaries, and multiline strings without crashing" do
+      uuid_bin = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>>
+      cols = ["id", "meta", "tags", "note"]
+      rows = [[uuid_bin, %{"k" => "v"}, ["a", "b"], "line1\nline2"]]
+
+      csv = ExportModal.format_export(ExportModal.new(format: :csv), cols, rows)
+      assert csv =~ "01020304-0506-0708-090a-0b0c0d0e0f10"
+      assert csv =~ ~s("{""k"":""v""}")
+      assert csv =~ "\"line1\nline2\""
+
+      json =
+        ExportModal.format_export(ExportModal.new(format: :json), cols, rows)
+        |> Jason.decode!()
+
+      assert [
+               %{
+                 "id" => "01020304-0506-0708-090a-0b0c0d0e0f10",
+                 "meta" => %{"k" => "v"},
+                 "tags" => ["a", "b"],
+                 "note" => "line1\nline2"
+               }
+             ] = json
+
+      assert Enum.map(ExportModal.dropdown_options(ExportModal.new(), :scope), & &1.label) == [
+               "loaded (All loaded rows)",
+               "visible (Current page/view)"
+             ]
     end
   end
 

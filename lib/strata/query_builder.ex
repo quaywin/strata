@@ -9,14 +9,139 @@ defmodule Strata.QueryBuilder do
   @type statement :: {String.t(), [term()]}
 
   @doc """
-  Coerces an edited inline input string back toward the original cell's type
-  where safe (`integer`, `float`, `boolean`), leaving strings and explicit `nil`
-  unchanged.
+  Coerces an edited inline input string back toward the original cell's type or
+  explicit SQL column type (`col_type`), leaving strings and explicit `nil` unchanged.
   """
   @spec coerce_value(term(), term()) :: term()
-  def coerce_value(nil, _orig), do: nil
+  def coerce_value(val, orig), do: coerce_value(val, orig, nil, [])
 
-  def coerce_value(val, orig) when is_binary(val) do
+  @spec coerce_value(term(), term(), String.t() | nil, keyword()) :: term()
+  def coerce_value(val, orig, col_type, opts \\ [])
+
+  def coerce_value(nil, _orig, _col_type, _opts), do: nil
+
+  def coerce_value(val, orig, col_type, opts) when is_binary(val) do
+    driver = opts |> Keyword.get(:driver, :postgres) |> Adapter.normalize_driver()
+
+    type_down =
+      if is_binary(col_type), do: col_type |> String.trim() |> String.downcase(), else: nil
+
+    case coerce_by_sql_type(val, type_down, driver) do
+      {:ok, coerced} -> coerced
+      :fallback -> coerce_by_sample_value(val, orig)
+    end
+  end
+
+  def coerce_value(val, _orig, _col_type, _opts), do: val
+
+  @doc """
+  Extracts a `%{col_name => sql_type}` lookup map from `DataStore.get_schema_cache/3` info.
+  """
+  @spec column_type_map(String.t() | nil, String.t() | nil, String.t() | nil) :: %{
+          String.t() => String.t()
+        }
+  def column_type_map(profile_id, schema, table_name)
+      when is_binary(profile_id) and is_binary(table_name) do
+    case Strata.DataStore.get_schema_cache(profile_id, schema, table_name) do
+      {:ok, %{rows: rows}} when is_list(rows) ->
+        Map.new(rows, fn
+          [col, dtype | _] -> {to_string(col), to_string(dtype || "")}
+          _ -> {"", ""}
+        end)
+        |> Map.delete("")
+
+      _ ->
+        %{}
+    end
+  end
+
+  def column_type_map(_profile_id, _schema, _table_name), do: %{}
+
+  defp coerce_by_sql_type(_val, nil, _driver), do: :fallback
+  defp coerce_by_sql_type(_val, "", _driver), do: :fallback
+
+  defp coerce_by_sql_type(val, type_down, driver) do
+    trimmed = String.trim(val)
+
+    cond do
+      trimmed == "" ->
+        :fallback
+
+      type_down == "uuid" and driver == :postgres ->
+        case parse_uuid_binary(trimmed) do
+          {:ok, bin} -> {:ok, bin}
+          :error -> :fallback
+        end
+
+      String.contains?(type_down, ["int", "serial"]) and
+          not String.contains?(type_down, ["point", "interval"]) ->
+        case Integer.parse(trimmed) do
+          {int, ""} -> {:ok, int}
+          _ -> :fallback
+        end
+
+      String.contains?(type_down, ["float", "double", "real"]) ->
+        case Float.parse(trimmed) do
+          {flt, ""} -> {:ok, flt}
+          _ -> :fallback
+        end
+
+      String.contains?(type_down, ["numeric", "decimal"]) and driver in [:postgres, :mysql] ->
+        if Code.ensure_loaded?(Decimal) do
+          case Decimal.parse(trimmed) do
+            {dec, ""} -> {:ok, dec}
+            _ -> :fallback
+          end
+        else
+          :fallback
+        end
+
+      String.contains?(type_down, "bool") ->
+        case String.downcase(trimmed) do
+          v when v in ["true", "1", "t", "yes"] -> {:ok, true}
+          v when v in ["false", "0", "f", "no"] -> {:ok, false}
+          _ -> :fallback
+        end
+
+      type_down == "date" and driver in [:postgres, :mysql] ->
+        case Date.from_iso8601(trimmed) do
+          {:ok, d} -> {:ok, d}
+          _ -> :fallback
+        end
+
+      String.starts_with?(type_down, "time") and not String.starts_with?(type_down, "timestamp") and
+          driver in [:postgres, :mysql] ->
+        case Time.from_iso8601(trimmed) do
+          {:ok, t} -> {:ok, t}
+          _ -> :fallback
+        end
+
+      String.contains?(type_down, ["timestamp", "datetime"]) and driver in [:postgres, :mysql] ->
+        iso = String.replace(trimmed, " ", "T")
+
+        case DateTime.from_iso8601(iso) do
+          {:ok, dt, _offset} ->
+            {:ok, dt}
+
+          _ ->
+            case NaiveDateTime.from_iso8601(iso) do
+              {:ok, ndt} -> {:ok, ndt}
+              _ -> :fallback
+            end
+        end
+
+      type_down in ["json", "jsonb"] and driver == :postgres ->
+        case Jason.decode(trimmed) do
+          {:ok, decoded} -> {:ok, decoded}
+          _ -> :fallback
+        end
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp coerce_by_sample_value(val, orig) do
     cond do
       is_integer(orig) ->
         case Integer.parse(String.trim(val)) do
@@ -44,7 +169,18 @@ defmodule Strata.QueryBuilder do
     end
   end
 
-  def coerce_value(val, _orig), do: val
+  defp parse_uuid_binary(str) do
+    hex = String.replace(str, "-", "")
+
+    if byte_size(hex) == 32 do
+      case Base.decode16(hex, case: :mixed) do
+        {:ok, <<_::128>> = bin} -> {:ok, bin}
+        _ -> :error
+      end
+    else
+      :error
+    end
+  end
 
   @doc """
   Builds a parameterized `UPDATE` statement for a single modified row.
@@ -225,7 +361,9 @@ defmodule Strata.QueryBuilder do
   def build_filter_select(driver, qualified_table, columns, filter_spec, opts \\ []) do
     order_by = Keyword.get(opts, :order_by)
     limit = Keyword.get(opts, :limit, 200)
+    offset = Keyword.get(opts, :offset, 0)
     sample_row = Keyword.get(opts, :sample_row, [])
+    column_types = Keyword.get(opts, :column_types, %{})
 
     order_sql =
       case order_by do
@@ -237,21 +375,23 @@ defmodule Strata.QueryBuilder do
       end
 
     limit_sql = if is_integer(limit) and limit > 0, do: " LIMIT #{limit}", else: ""
+    offset_sql = if is_integer(offset) and offset > 0, do: " OFFSET #{offset}", else: ""
 
-    case build_filter_where(driver, columns, filter_spec, sample_row) do
+    case build_filter_where(driver, columns, filter_spec, sample_row, column_types) do
       {:ok, "", []} ->
-        {:ok, {"SELECT * FROM #{qualified_table}#{order_sql}#{limit_sql};", []}}
+        {:ok, {"SELECT * FROM #{qualified_table}#{order_sql}#{limit_sql}#{offset_sql};", []}}
 
       {:ok, where_sql, params} ->
         {:ok,
-         {"SELECT * FROM #{qualified_table} WHERE #{where_sql}#{order_sql}#{limit_sql};", params}}
+         {"SELECT * FROM #{qualified_table} WHERE #{where_sql}#{order_sql}#{limit_sql}#{offset_sql};",
+          params}}
 
       {:error, _} = err ->
         err
     end
   end
 
-  defp build_filter_where(_driver, _columns, %{mode: :raw, raw_where: raw}, _sample_row) do
+  defp build_filter_where(_driver, _columns, %{mode: :raw, raw_where: raw}, _sample_row, _types) do
     trimmed = String.trim(to_string(raw || ""))
     {:ok, trimmed, []}
   end
@@ -260,7 +400,8 @@ defmodule Strata.QueryBuilder do
          driver,
          columns,
          %{mode: :builder, column: col, op: op, value: val},
-         sample_row
+         sample_row,
+         column_types
        ) do
     norm_driver = Adapter.normalize_driver(driver)
     val_str = to_string(val || "")
@@ -276,7 +417,16 @@ defmodule Strata.QueryBuilder do
         build_all_columns_where(driver, norm_driver, columns, op, val_str)
 
       true ->
-        build_single_column_where(driver, norm_driver, columns, col, op, val, sample_row)
+        build_single_column_where(
+          driver,
+          norm_driver,
+          columns,
+          col,
+          op,
+          val,
+          sample_row,
+          column_types
+        )
     end
   end
 
@@ -326,7 +476,16 @@ defmodule Strata.QueryBuilder do
     end
   end
 
-  defp build_single_column_where(driver, norm_driver, columns, col, op, val, sample_row) do
+  defp build_single_column_where(
+         driver,
+         norm_driver,
+         columns,
+         col,
+         op,
+         val,
+         sample_row,
+         column_types
+       ) do
     q_col = Adapter.quote_identifier(driver, col)
     ph = placeholder(driver, 1)
 
@@ -361,7 +520,8 @@ defmodule Strata.QueryBuilder do
         else
           col_idx = Enum.find_index(columns, &(to_string(&1) == col))
           sample_val = if col_idx, do: Enum.at(sample_row, col_idx), else: nil
-          coerced = if is_nil(sample_val), do: val, else: coerce_value(val, sample_val)
+          col_type = Map.get(column_types || %{}, col)
+          coerced = coerce_value(val, sample_val, col_type, driver: norm_driver)
           sql_op = Atom.to_string(op)
           {:ok, "#{q_col} #{sql_op} #{ph}", [coerced]}
         end
@@ -428,15 +588,16 @@ defmodule Strata.QueryBuilder do
   def paginate_select_query(sql, limit \\ 100, offset \\ 0)
       when is_binary(sql) and is_integer(limit) and limit > 0 and is_integer(offset) and
              offset >= 0 do
-    case single_statement_body(sql) do
+    case analyze_single_statement(sql) do
       nil ->
         :passthrough
 
-      body ->
+      {body, top_level_text} ->
         stripped = strip_leading_sql_comments(body)
 
         if Regex.match?(~r/^(?:SELECT|WITH)\b/i, stripped) and
-             not has_top_level_limit_or_lock?(body) do
+             not has_top_level_limit_or_lock_text?(top_level_text) and
+             Strata.Core.SafeMode.classify_sql(body).read_only? do
           wrapped = "SELECT * FROM (#{body}) AS _strata_page LIMIT #{limit + 1} OFFSET #{offset}"
           {:paginated, wrapped, limit}
         else
@@ -445,35 +606,36 @@ defmodule Strata.QueryBuilder do
     end
   end
 
-  defp single_statement_body(sql) do
-    {semis, _in_q, _in_lc, _in_bc} = scan_sql_state(sql, :semicolons)
+  defp analyze_single_statement(sql) do
     trimmed = String.trim(sql)
 
-    cond do
-      trimmed == "" ->
-        nil
+    if trimmed == "" do
+      nil
+    else
+      {semis, top_level_text} = scan_sql_single_pass(sql)
 
-      semis == [] ->
-        trimmed
+      cond do
+        semis == [] ->
+          {trimmed, top_level_text}
 
-      length(semis) == 1 ->
-        pos = hd(semis)
-        after_semi = sql |> String.slice((pos + 1)..-1//1) |> String.trim()
+        length(semis) == 1 ->
+          pos = hd(semis)
+          after_semi = sql |> binary_part(pos + 1, byte_size(sql) - pos - 1) |> String.trim()
 
-        if after_semi == "" do
-          sql |> String.slice(0, pos) |> String.trim()
-        else
+          if after_semi == "" do
+            body = sql |> binary_part(0, pos) |> String.trim()
+            if body == "", do: nil, else: {body, top_level_text}
+          else
+            nil
+          end
+
+        true ->
           nil
-        end
-
-      true ->
-        nil
+      end
     end
   end
 
-  defp has_top_level_limit_or_lock?(sql) do
-    {top_level_text, _, _, _} = scan_sql_state(sql, :top_level_text)
-
+  defp has_top_level_limit_or_lock_text?(top_level_text) do
     Regex.match?(
       ~r/\b(?:LIMIT\s+\d+|LIMIT\s+ALL|FETCH\s+(?:FIRST|NEXT)\b|INTO\s+OUTFILE\b|FOR\s+(?:UPDATE|SHARE)\b)/i,
       top_level_text
@@ -505,70 +667,105 @@ defmodule Strata.QueryBuilder do
     end
   end
 
-  defp scan_sql_state(sql, mode) do
-    len = String.length(sql)
-    do_scan_sql(sql, 0, len, mode, [], 0, false, false, false)
+  defp scan_sql_single_pass(sql) do
+    do_scan_bin(sql, 0, [], [], 0, :top)
   end
 
-  defp do_scan_sql(_sql, idx, len, :top_level_text, acc, _depth, _q, _lc, _bc)
-       when idx >= len do
-    {acc |> Enum.reverse() |> IO.iodata_to_binary(), false, false, false}
+  defp do_scan_bin("", _pos, semis, top_acc, _depth, _mode) do
+    {Enum.reverse(semis), top_acc |> Enum.reverse() |> IO.iodata_to_binary()}
   end
 
-  defp do_scan_sql(_sql, idx, len, :semicolons, acc, _depth, _q, _lc, _bc) when idx >= len do
-    {Enum.reverse(acc), false, false, false}
+  defp do_scan_bin(<<?\n, rest::binary>>, pos, semis, top_acc, depth, :line_comment) do
+    next_top = if depth == 0, do: [?\n | top_acc], else: top_acc
+    do_scan_bin(rest, pos + 1, semis, next_top, depth, :top)
   end
 
-  defp do_scan_sql(sql, idx, len, mode, acc, depth, in_q?, in_lc?, in_bc?) do
-    ch = String.at(sql, idx)
-    nxt = String.at(sql, idx + 1)
+  defp do_scan_bin(<<_, rest::binary>>, pos, semis, top_acc, depth, :line_comment) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :line_comment)
+  end
 
-    cond do
-      in_lc? and ch == "\n" ->
-        next_acc = if mode == :top_level_text, do: ["\n" | acc], else: acc
-        do_scan_sql(sql, idx + 1, len, mode, next_acc, depth, false, false, false)
+  defp do_scan_bin(<<"*/", rest::binary>>, pos, semis, top_acc, depth, :block_comment) do
+    next_top = if depth == 0, do: [?\s | top_acc], else: top_acc
+    do_scan_bin(rest, pos + 2, semis, next_top, depth, :top)
+  end
 
-      in_lc? ->
-        do_scan_sql(sql, idx + 1, len, mode, acc, depth, false, true, false)
+  defp do_scan_bin(<<_, rest::binary>>, pos, semis, top_acc, depth, :block_comment) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :block_comment)
+  end
 
-      in_bc? and ch == "*" and nxt == "/" ->
-        next_acc = if mode == :top_level_text, do: [" " | acc], else: acc
-        do_scan_sql(sql, idx + 2, len, mode, next_acc, depth, false, false, false)
+  defp do_scan_bin(<<"''", rest::binary>>, pos, semis, top_acc, depth, :single_quote) do
+    do_scan_bin(rest, pos + 2, semis, top_acc, depth, :single_quote)
+  end
 
-      in_bc? ->
-        do_scan_sql(sql, idx + 1, len, mode, acc, depth, false, false, true)
+  defp do_scan_bin(<<?', rest::binary>>, pos, semis, top_acc, depth, :single_quote) do
+    next_top = if depth == 0, do: [?\s | top_acc], else: top_acc
+    do_scan_bin(rest, pos + 1, semis, next_top, depth, :top)
+  end
 
-      in_q? and ch == "'" and nxt == "'" ->
-        do_scan_sql(sql, idx + 2, len, mode, acc, depth, true, false, false)
+  defp do_scan_bin(<<_, rest::binary>>, pos, semis, top_acc, depth, :single_quote) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :single_quote)
+  end
 
-      in_q? and ch == "'" ->
-        next_acc = if mode == :top_level_text, do: [" " | acc], else: acc
-        do_scan_sql(sql, idx + 1, len, mode, next_acc, depth, false, false, false)
+  defp do_scan_bin(<<"\"\"", rest::binary>>, pos, semis, top_acc, depth, :double_quote) do
+    do_scan_bin(rest, pos + 2, semis, top_acc, depth, :double_quote)
+  end
 
-      in_q? ->
-        do_scan_sql(sql, idx + 1, len, mode, acc, depth, true, false, false)
+  defp do_scan_bin(<<?", rest::binary>>, pos, semis, top_acc, depth, :double_quote) do
+    next_top = if depth == 0, do: [?\s | top_acc], else: top_acc
+    do_scan_bin(rest, pos + 1, semis, next_top, depth, :top)
+  end
 
-      ch == "-" and nxt == "-" ->
-        do_scan_sql(sql, idx + 2, len, mode, acc, depth, false, true, false)
+  defp do_scan_bin(<<_, rest::binary>>, pos, semis, top_acc, depth, :double_quote) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :double_quote)
+  end
 
-      ch == "/" and nxt == "*" ->
-        do_scan_sql(sql, idx + 2, len, mode, acc, depth, false, false, true)
+  defp do_scan_bin(<<"``", rest::binary>>, pos, semis, top_acc, depth, :backtick) do
+    do_scan_bin(rest, pos + 2, semis, top_acc, depth, :backtick)
+  end
 
-      ch == "'" ->
-        do_scan_sql(sql, idx + 1, len, mode, acc, depth, true, false, false)
+  defp do_scan_bin(<<?`, rest::binary>>, pos, semis, top_acc, depth, :backtick) do
+    next_top = if depth == 0, do: [?\s | top_acc], else: top_acc
+    do_scan_bin(rest, pos + 1, semis, next_top, depth, :top)
+  end
 
-      ch == "(" ->
-        do_scan_sql(sql, idx + 1, len, mode, acc, depth + 1, false, false, false)
+  defp do_scan_bin(<<_, rest::binary>>, pos, semis, top_acc, depth, :backtick) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :backtick)
+  end
 
-      ch == ")" ->
-        do_scan_sql(sql, idx + 1, len, mode, acc, max(0, depth - 1), false, false, false)
+  defp do_scan_bin(<<"--", rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 2, semis, top_acc, depth, :line_comment)
+  end
 
-      ch == ";" and mode == :semicolons ->
-        do_scan_sql(sql, idx + 1, len, mode, [idx | acc], depth, false, false, false)
+  defp do_scan_bin(<<"/*", rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 2, semis, top_acc, depth, :block_comment)
+  end
 
-      true ->
-        next_acc = if mode == :top_level_text and depth == 0, do: [ch | acc], else: acc
-        do_scan_sql(sql, idx + 1, len, mode, next_acc, depth, false, false, false)
-    end
+  defp do_scan_bin(<<?', rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :single_quote)
+  end
+
+  defp do_scan_bin(<<?", rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :double_quote)
+  end
+
+  defp do_scan_bin(<<?`, rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth, :backtick)
+  end
+
+  defp do_scan_bin(<<?(, rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, depth + 1, :top)
+  end
+
+  defp do_scan_bin(<<?), rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 1, semis, top_acc, max(0, depth - 1), :top)
+  end
+
+  defp do_scan_bin(<<?;, rest::binary>>, pos, semis, top_acc, depth, :top) do
+    do_scan_bin(rest, pos + 1, [pos | semis], top_acc, depth, :top)
+  end
+
+  defp do_scan_bin(<<byte, rest::binary>>, pos, semis, top_acc, depth, :top) do
+    next_top = if depth == 0, do: [byte | top_acc], else: top_acc
+    do_scan_bin(rest, pos + 1, semis, next_top, depth, :top)
   end
 end

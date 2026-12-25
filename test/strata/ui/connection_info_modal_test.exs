@@ -67,19 +67,19 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
       }
 
       assert ConnectionURI.format_uri(pg) ==
-               "postgres://admin:***@db.internal:5432/orders?sslmode=require"
+               "postgres://admin:***@db.internal:5432/orders?sslmode=verify-full"
 
       assert ConnectionURI.format_uri(pg, include_password?: true) ==
-               "postgres://admin:p%40ss%3Aword@db.internal:5432/orders?sslmode=require"
+               "postgres://admin:p%40ss%3Aword@db.internal:5432/orders?sslmode=verify-full"
 
       assert ConnectionURI.format_cli_command(pg) ==
-               ~s(psql "postgres://admin@db.internal:5432/orders?sslmode=require")
+               ~s(psql "postgres://admin@db.internal:5432/orders?sslmode=verify-full")
 
       assert ConnectionURI.format_cli_command(pg, include_password?: true) ==
-               ~s(psql "postgres://admin:p%40ss%3Aword@db.internal:5432/orders?sslmode=require")
+               ~s(psql "postgres://admin:p%40ss%3Aword@db.internal:5432/orders?sslmode=verify-full")
 
       assert ConnectionURI.format_env_snippet(pg) ==
-               ~s(DATABASE_URL="postgres://admin:***@db.internal:5432/orders?sslmode=require")
+               ~s(DATABASE_URL="postgres://admin:***@db.internal:5432/orders?sslmode=verify-full")
 
       assert ConnectionURI.format_ssh_command(pg) ==
                "ssh -N -L 15432:db.internal:5432 ops@bastion.example.com -p 2222 -i ~/.ssh/id_ed25519"
@@ -88,7 +88,7 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
       pg_env = %{pg | password: "${DB_PASSWORD}", ssh: nil}
 
       assert ConnectionURI.format_uri(pg_env, include_password?: true) ==
-               "postgres://admin:${DB_PASSWORD}@db.internal:5432/orders?sslmode=require"
+               "postgres://admin:${DB_PASSWORD}@db.internal:5432/orders?sslmode=verify-full"
 
       my = %ConnectionProfile{
         id: "my1",
@@ -103,7 +103,7 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
       }
 
       assert ConnectionURI.format_uri(my) ==
-               "mysql://root:***@mysql.local:3306/shop?ssl-mode=REQUIRED"
+               "mysql://root:***@mysql.local:3306/shop?ssl-mode=VERIFY_IDENTITY"
 
       assert ConnectionURI.format_cli_command(my) ==
                "mysql -h mysql.local -P 3306 -u root -p shop --ssl-mode=REQUIRED"
@@ -152,7 +152,7 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
       m1 = ConnectionInfoModal.handle_key(modal, "u")
 
       assert Process.get(:strata_test_clipboard) ==
-               "postgres://deployer:***@pg.internal:5432/core?sslmode=require"
+               "postgres://deployer:***@pg.internal:5432/core?sslmode=verify-full"
 
       assert m1.status_message =~ "masked"
 
@@ -165,12 +165,12 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
       _m3 = ConnectionInfoModal.handle_key(m2, "y")
 
       assert Process.get(:strata_test_clipboard) ==
-               "postgres://deployer:topsecret@pg.internal:5432/core?sslmode=require"
+               "postgres://deployer:topsecret@pg.internal:5432/core?sslmode=verify-full"
 
       _m4 = ConnectionInfoModal.handle_key(m2, "c")
 
       assert Process.get(:strata_test_clipboard) ==
-               ~s(psql "postgres://deployer:topsecret@pg.internal:5432/core?sslmode=require")
+               ~s(psql "postgres://deployer:topsecret@pg.internal:5432/core?sslmode=verify-full")
 
       _m5 = ConnectionInfoModal.handle_key(m2, "p")
       assert Process.get(:strata_test_clipboard) == "topsecret"
@@ -178,7 +178,7 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
       _m6 = ConnectionInfoModal.handle_key(m2, "v")
 
       assert Process.get(:strata_test_clipboard) ==
-               ~s(DATABASE_URL="postgres://deployer:topsecret@pg.internal:5432/core?sslmode=require")
+               ~s(DATABASE_URL="postgres://deployer:topsecret@pg.internal:5432/core?sslmode=verify-full")
 
       # Apply background live diagnostics (status: :idle): updates Status without clobbering default hint
       auto_diag =
@@ -188,6 +188,15 @@ defmodule Strata.UI.Components.ConnectionInfoModalTest do
         )
 
       assert auto_diag.server_version == "PostgreSQL 16.4"
+
+      # Security row displays explicit SSL mode instead of generic "Enabled"
+      req_prof = %{prof | options: %{ssl: true, ssl_mode: :require, safety_mode: :confirm_writes}}
+
+      req_rendered =
+        ConnectionInfoModal.render(ConnectionInfoModal.new(req_prof), %{width: 80, height: 24})
+
+      sec_field = Enum.find(req_rendered.fields, &(&1.key == :info_security))
+      assert sec_field.value =~ "Require (no CA check)"
       assert auto_diag.latency_ms == 9
       assert auto_diag.status == :idle
       assert auto_diag.status_message == nil

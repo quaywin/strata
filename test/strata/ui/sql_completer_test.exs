@@ -228,4 +228,17 @@ defmodule Strata.UI.Components.SQLCompleterTest do
       assert new_cursor == {0, 19}
     end
   end
+
+  describe "statement_at_cursor" do
+    test "splits statements accurately with quotes, comments, and UTF-8 text" do
+      sql = "SELECT 'xin chào; ''vẫn chuỗi'''; -- comment ;\n/* block ; */ SELECT \"a;b\" FROM t;"
+      {stmt1, before1} = SQLCompleter.statement_at_cursor(sql, {0, 10})
+      assert stmt1 == "SELECT 'xin chào; ''vẫn chuỗi'''"
+      assert before1 == "SELECT 'xi"
+
+      {stmt2, before2} = SQLCompleter.statement_at_cursor(sql, {1, 20})
+      assert stmt2 == " -- comment ;\n/* block ; */ SELECT \"a;b\" FROM t"
+      assert before2 == " -- comment ;\n/* block ; */ SELECT"
+    end
+  end
 end

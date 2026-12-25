@@ -13,7 +13,7 @@ defmodule Strata.ConnectionSupervisor do
     DynamicSupervisor.start_link(__MODULE__, init_arg, name: __MODULE__)
   end
 
-  @type channel :: :query | :control
+  @type channel :: :query | :control | :tunnel
 
   @doc """
   Starts a supervised ConnectionWorker for `profile` and optional `channel` (`:query` | `:control`).
@@ -71,14 +71,79 @@ defmodule Strata.ConnectionSupervisor do
   end
 
   @doc """
-  Stops the ConnectionWorker process(es) (`:query` and `:control`) for the given profile ID.
+  Returns an existing supervised shared `SSHTunnel` `{:ok, local_port, tunnel_pid}`
+  for `profile_id`, or starts one under `ConnectionSupervisor` so `:query`, `:control`,
+  and `Watch` share a single SSH handshake and tunnel process.
+  """
+  @spec get_or_start_tunnel(String.t(), Strata.SSHProfile.t(), String.t(), pos_integer()) ::
+          {:ok, pos_integer(), pid()} | {:error, term()}
+  def get_or_start_tunnel(profile_id, %Strata.SSHProfile{} = ssh_profile, target_host, target_port)
+      when is_binary(profile_id) do
+    case lookup_worker(profile_id, :tunnel) do
+      {:ok, pid} ->
+        case Strata.SSHTunnel.get_port(pid) do
+          {:ok, port} ->
+            Strata.DataStore.put_tunnel_endpoint(profile_id, "127.0.0.1", port, pid)
+            {:ok, port, pid}
+
+          {:error, _} ->
+            start_shared_tunnel(profile_id, ssh_profile, target_host, target_port)
+        end
+
+      {:error, :not_found} ->
+        start_shared_tunnel(profile_id, ssh_profile, target_host, target_port)
+    end
+  end
+
+  defp start_shared_tunnel(profile_id, ssh_profile, target_host, target_port) do
+    spec = {
+      Strata.SSHTunnel,
+      [
+        ssh_profile: ssh_profile,
+        target_host: target_host,
+        target_port: target_port,
+        name: via_tuple(profile_id, :tunnel)
+      ]
+    }
+
+    res =
+      try do
+        DynamicSupervisor.start_child(__MODULE__, spec)
+      catch
+        :exit, reason -> {:error, reason}
+      end
+
+    pid_res =
+      case res do
+        {:ok, pid} -> {:ok, pid}
+        {:ok, pid, _info} -> {:ok, pid}
+        {:error, {:already_started, pid}} -> {:ok, pid}
+        {:error, reason} -> {:error, reason}
+      end
+
+    with {:ok, pid} <- pid_res,
+         {:ok, port} <- Strata.SSHTunnel.get_port(pid) do
+      Strata.DataStore.put_tunnel_endpoint(profile_id, "127.0.0.1", port, pid)
+      {:ok, port, pid}
+    else
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Stops the ConnectionWorker process(es) (`:query`, `:control`) and shared `:tunnel`
+  for the given profile ID.
   """
   @spec stop_worker(String.t()) :: :ok | {:error, :not_found}
   def stop_worker(profile_id) when is_binary(profile_id) do
     control_res = stop_channel_worker(profile_id, :control)
     query_res = stop_channel_worker(profile_id, :query)
+    tunnel_res = stop_channel_worker(profile_id, :tunnel)
+    Strata.DataStore.delete_tunnel_endpoint(profile_id)
+    Strata.DataStore.delete_backend_pid(profile_id)
 
-    if query_res == :ok or control_res == :ok do
+    if query_res == :ok or control_res == :ok or tunnel_res == :ok do
       :ok
     else
       {:error, :not_found}

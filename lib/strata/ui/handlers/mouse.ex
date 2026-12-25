@@ -13,8 +13,14 @@ defmodule Strata.UI.Handlers.Mouse do
   }
 
   alias Strata.UI.Handlers.{AI, Input, Modals, MousePanes, SchemaGraph}
-  alias Strata.UI.{Modal, Renderer, Selection, StateHelpers}
+  alias Strata.UI.Renderer.SchemaGraph, as: SchemaGraphRenderer
+  alias Strata.UI.Renderer.Sidebar, as: SidebarRenderer
+  alias Strata.UI.{Modal, Renderer, ScrollbarMath, Selection, StateHelpers}
   alias Strata.UI.State.SelectionState
+
+  @multi_click_ms 400
+  @scrollbar_hold_initial_ms 320
+  @scrollbar_hold_repeat_ms 55
 
   @doc "Handles mouse click and scroll wheel events."
   def handle_mouse(app, {:scroll, dir, x, y}) do
@@ -376,25 +382,593 @@ defmodule Strata.UI.Handlers.Mouse do
         state.status_message
       end
 
-    %{state | selection: %SelectionState{}, status_message: status}
+    %{state | selection: %SelectionState{}, status_message: status, last_text_click: nil}
   end
 
   def handle_drag_finish(%{selection: %SelectionState{drag_anchor: {_ax, _ay}}} = state, x, y) do
-    %{state | selection: %SelectionState{}}
-    |> handle_mouse_live({:click, x, y})
+    now = System.monotonic_time(:millisecond)
+
+    click_count =
+      case Map.get(state, :last_text_click) do
+        {{^x, ^y}, prev_count, prev_ts} when now - prev_ts <= @multi_click_ms ->
+          if prev_count >= 3, do: 1, else: prev_count + 1
+
+        _ ->
+          1
+      end
+
+    base_state = %{state | selection: %SelectionState{}, last_text_click: {{x, y}, click_count, now}}
+
+    if click_count in [2, 3] and allow_multi_click_copy?(base_state, x, y) do
+      text = Selection.extract_multi_click(base_state, {x, y}, click_count)
+
+      if text != "" do
+        label = if click_count == 2, do: "word", else: "line"
+
+        status =
+          case Strata.Clipboard.copy(text) do
+            :ok ->
+              preview =
+                text
+                |> String.replace(~r/\s+/, " ")
+                |> then(fn s ->
+                  if String.length(s) > 34, do: String.slice(s, 0, 31) <> "...", else: s
+                end)
+
+              "📋 Copied #{label}: #{preview}"
+
+            {:error, _} ->
+              "📋 Copy #{label} failed (no clipboard tool)"
+          end
+
+        # Stamp after synchronous screen capture/clipboard copy so slow cold captures
+        # do not eat into the triple-click window.
+        finished_ts = System.monotonic_time(:millisecond)
+        %{base_state | status_message: status, last_text_click: {{x, y}, click_count, finished_ts}}
+      else
+        handle_mouse_live(base_state, {:click, x, y})
+      end
+    else
+      handle_mouse_live(base_state, {:click, x, y})
+    end
   end
 
   def handle_drag_finish(state, _x, _y) do
     %{state | selection: %SelectionState{}}
   end
 
-  @doc "Determines mouse cursor shape (`:pointer`, `:text`, `:default`) for `{x, y}`."
+  defp allow_multi_click_copy?(%{modals: [_ | _]}, _x, _y), do: false
+
+  defp allow_multi_click_copy?(app, x, y) do
+    layout = Renderer.layout_for(app)
+    areas = Renderer.datagrid_areas(layout.datagrid, app)
+    insp_areas = Renderer.inspector_areas(areas.inspector_area)
+    filter_dd = Renderer.filter_dropdown_data(app, layout.datagrid)
+    ai_area = Map.get(layout, :ai_panel)
+
+    ai_hist_area =
+      if ai_area != nil and get_in(app, [:ai, :panel_open]) == true do
+        AIChatPanel.areas(ai_area, input_text: get_in(app, [:ai, :input_text]) || "").history_area
+      else
+        nil
+      end
+
+    editor_comp =
+      if layout.editor.height > 0,
+        do: Renderer.editor_completion_rect(app, layout.editor),
+        else: nil
+
+    editor_btns =
+      if layout.editor.height > 0,
+        do: Renderer.editor_bottom_buttons(app, layout.editor),
+        else: %{run_rect: nil, ai_rect: nil}
+
+    blocked_overlay? =
+      (filter_dd != nil and StateHelpers.inside_area?(x, y, filter_dd.rect)) or
+        (editor_comp != nil and StateHelpers.inside_area?(x, y, editor_comp)) or
+        (editor_btns.run_rect != nil and StateHelpers.inside_area?(x, y, editor_btns.run_rect)) or
+        (editor_btns.ai_rect != nil and StateHelpers.inside_area?(x, y, editor_btns.ai_rect))
+
+    cond do
+      blocked_overlay? -> false
+      insp_areas != nil and inside_inner?(x, y, insp_areas.value_area) -> true
+      inside_inner?(x, y, ai_hist_area) -> true
+      inside_inner?(x, y, layout.editor) -> true
+      true -> false
+    end
+  end
+
+  defp inside_inner?(x, y, %{x: rx, y: ry, width: rw, height: rh}) when rw >= 3 and rh >= 3 do
+    x > rx and x < rx + rw - 1 and y > ry and y < ry + rh - 1
+  end
+
+  defp inside_inner?(_x, _y, _rect), do: false
+
+  @doc """
+  Checks if a left-button mouse down at `{x, y}` hits any visible scrollbar
+  (thumb drag, track jump, or begin/end arrow nudge).
+  """
+  @spec try_scrollbar_down(map(), integer(), integer()) ::
+          {:drag, map()} | {:jump, map()} | :none
+  def try_scrollbar_down(%{modals: [_ | _]}, _x, _y), do: :none
+
+  def try_scrollbar_down(app, x, y) do
+    app = cancel_scrollbar_hold(app)
+
+    case scrollbar_hit(app, x, y) do
+      nil ->
+        :none
+
+      %{hit: {:thumb, grab_offset, track_len}} = meta ->
+        drag = %{
+          target: meta.target,
+          axis: meta.axis,
+          rect: meta.rect,
+          max_scroll: meta.max_scroll,
+          track_len: track_len,
+          grab_offset: grab_offset,
+          arrows?: meta.arrows?
+        }
+
+        {:drag, %{app | scrollbar_drag: drag, selection: %SelectionState{}, quit_armed?: false}}
+
+      %{hit: {:track, target_pos, _track_len}} = meta ->
+        updated =
+          app
+          |> apply_scrollbar_pos(meta.target, target_pos, meta.max_scroll)
+          |> Map.merge(%{selection: %SelectionState{}, quit_armed?: false})
+
+        {:jump, updated}
+
+      %{hit: {:arrow, delta}} = meta ->
+        updated =
+          app
+          |> apply_scrollbar_pos(meta.target, meta.pos + delta, meta.max_scroll)
+          |> Map.merge(%{selection: %SelectionState{}, quit_armed?: false})
+          |> maybe_arm_scrollbar_hold(meta.target, delta, meta.max_scroll)
+
+        {:jump, updated}
+    end
+  end
+
+  @doc "Cancels any active scrollbar arrow press-and-hold auto-repeat timer."
+  @spec cancel_scrollbar_hold(map()) :: map()
+  def cancel_scrollbar_hold(%{scrollbar_hold: %{timer: timer}} = state) do
+    if is_reference(timer), do: Process.cancel_timer(timer)
+    %{state | scrollbar_hold: nil}
+  end
+
+  def cancel_scrollbar_hold(state), do: state
+
+  @doc "Advances an active scrollbar arrow press-and-hold repeat tick matching `ref`."
+  @spec step_scrollbar_hold(map(), reference()) :: {map(), boolean()}
+  def step_scrollbar_hold(%{modals: [_ | _]} = state, _ref) do
+    {cancel_scrollbar_hold(state), false}
+  end
+
+  def step_scrollbar_hold(%{scrollbar_hold: %{ref: ref} = hold} = state, ref) do
+    curr_pos = current_scrollbar_pos(state, hold.target, hold.max_scroll)
+    next_state = apply_scrollbar_pos(state, hold.target, curr_pos + hold.delta, hold.max_scroll)
+
+    if next_state == state do
+      {%{state | scrollbar_hold: nil}, false}
+    else
+      new_pos = current_scrollbar_pos(next_state, hold.target, hold.max_scroll)
+      more? = (hold.delta < 0 and new_pos > 0) or (hold.delta > 0 and new_pos < hold.max_scroll)
+
+      final_state =
+        if more? do
+          timer =
+            Process.send_after(self(), {:scrollbar_hold_tick, ref}, @scrollbar_hold_repeat_ms)
+
+          %{next_state | scrollbar_hold: %{hold | timer: timer}}
+        else
+          %{next_state | scrollbar_hold: nil}
+        end
+
+      {final_state, true}
+    end
+  end
+
+  def step_scrollbar_hold(state, _stale_ref), do: {state, false}
+
+  defp maybe_arm_scrollbar_hold(state, target, delta, max_scroll) do
+    pos = current_scrollbar_pos(state, target, max_scroll)
+    more? = (delta < 0 and pos > 0) or (delta > 0 and pos < max_scroll)
+
+    if more? do
+      ref = make_ref()
+      timer = Process.send_after(self(), {:scrollbar_hold_tick, ref}, @scrollbar_hold_initial_ms)
+
+      %{
+        state
+        | scrollbar_hold: %{
+            ref: ref,
+            target: target,
+            delta: delta,
+            max_scroll: max_scroll,
+            timer: timer
+          }
+      }
+    else
+      state
+    end
+  end
+
+  defp current_scrollbar_pos(state, target, max_scroll) do
+    raw =
+      case target do
+        :sidebar -> Map.get(state.sidebar, :scroll_offset) || 0
+        :schema_graph_v -> Map.get(state.schema_graph, :scroll_y) || 0
+        :ai_history -> Map.get(state.ai, :history_scroll) || 0
+        :editor -> StateHelpers.active_tab_scroll_offset(state) || 0
+        :inspector_value -> Map.get(state.inspector, :value_scroll) || 0
+        :inspector_summary -> Map.get(state.inspector, :summary_scroll) || 0
+        :grid_v -> (state.datagrid_state && state.datagrid_state.scroll_offset) || 0
+        :grid_h -> (state.datagrid_state && state.datagrid_state.col_offset) || 0
+      end
+
+    raw |> max(0) |> min(max_scroll)
+  end
+
+  @doc """
+  Updates the pane scroll offset while dragging an active scrollbar thumb.
+  """
+  @spec handle_scrollbar_drag(map(), integer(), integer()) :: map()
+  def handle_scrollbar_drag(%{scrollbar_drag: nil} = state, _x, _y), do: state
+
+  def handle_scrollbar_drag(%{scrollbar_drag: drag} = state, x, y) do
+    {coord, start, size} =
+      case drag.axis do
+        :vertical -> {y, drag.rect.y, drag.rect.height}
+        :horizontal -> {x, drag.rect.x, drag.rect.width}
+      end
+
+    effective_arrows? = drag.arrows? and size >= 3
+    track_origin = if effective_arrows?, do: start + 1, else: start
+    thumb_start = coord - track_origin - drag.grab_offset
+
+    pos =
+      ScrollbarMath.pos_for_thumb(drag.track_len, drag.max_scroll, thumb_start,
+        arrows?: effective_arrows?
+      )
+
+    apply_scrollbar_pos(state, drag.target, pos, drag.max_scroll)
+  end
+
+  defp scrollbar_hit(app, x, y) do
+    layout = Renderer.layout_for(app)
+    areas = Renderer.datagrid_areas(layout.datagrid, app)
+
+    hit_meta(x, y, sidebar_scrollbar_meta(app, layout, x, y)) ||
+      hit_meta(x, y, schema_graph_scrollbar_meta(app, layout, x, y)) ||
+      hit_meta(x, y, ai_scrollbar_meta(app, layout, x, y)) ||
+      hit_meta(x, y, editor_scrollbar_meta(app, layout, x, y)) ||
+      hit_inspector_scrollbar(app, areas, x, y) ||
+      hit_meta(x, y, grid_v_scrollbar_meta(app, areas, x, y)) ||
+      hit_meta(x, y, grid_h_scrollbar_meta(app, areas, x, y))
+  end
+
+  defp hit_meta(_x, _y, nil), do: nil
+
+  defp hit_meta(x, y, meta) do
+    hit =
+      case meta.axis do
+        :vertical ->
+          ScrollbarMath.hit_vertical(x, y, meta.rect, meta.max_scroll, meta.pos,
+            arrows?: meta.arrows?
+          )
+
+        :horizontal ->
+          ScrollbarMath.hit_horizontal(x, y, meta.rect, meta.max_scroll, meta.pos,
+            arrows?: meta.arrows?
+          )
+      end
+
+    if hit != :none, do: Map.put(meta, :hit, hit), else: nil
+  end
+
+  defp on_vertical_edge?(x, y, %{x: rx, y: ry, width: rw, height: rh}) do
+    rw > 0 and rh > 0 and x == rx + rw - 1 and y >= ry and y < ry + rh
+  end
+
+  defp on_vertical_edge?(_x, _y, _rect), do: false
+
+  defp on_horizontal_edge?(x, y, %{x: rx, y: ry, width: rw, height: rh}) do
+    rw > 0 and rh > 0 and y == ry + rh - 1 and x >= rx and x < rx + rw
+  end
+
+  defp on_horizontal_edge?(_x, _y, _rect), do: false
+
+  defp sidebar_scrollbar_meta(app, layout, x, y) do
+    sb_area = Map.get(layout, :sidebar)
+
+    if sb_area != nil and on_vertical_edge?(x, y, sb_area) do
+      vp = SidebarRenderer.render_viewport(app, sb_area)
+
+      if vp.max_offset > 0 do
+        %{
+          target: :sidebar,
+          axis: :vertical,
+          rect: sb_area,
+          max_scroll: vp.max_offset,
+          pos: vp.clamped_offset,
+          arrows?: true
+        }
+      end
+    end
+  end
+
+  defp schema_graph_scrollbar_meta(app, layout, x, y) do
+    graph_area = Map.get(layout, :graph)
+
+    if app.active_view == :graph_view and graph_area != nil and
+         on_vertical_edge?(x, y, graph_area) do
+      {sy, max_sy} = SchemaGraphRenderer.scroll_bounds(app, graph_area)
+
+      if max_sy > 0 do
+        %{
+          target: :schema_graph_v,
+          axis: :vertical,
+          rect: graph_area,
+          max_scroll: max_sy,
+          pos: sy,
+          arrows?: true
+        }
+      end
+    end
+  end
+
+  defp ai_scrollbar_meta(app, layout, x, y) do
+    ai_area = Map.get(layout, :ai_panel)
+
+    if ai_area != nil and get_in(app, [:ai, :panel_open]) == true and
+         on_vertical_edge?(x, y, ai_area) do
+      %{history_area: hist_area} =
+        AIChatPanel.areas(ai_area, input_text: get_in(app, [:ai, :input_text]) || "")
+
+      if on_vertical_edge?(x, y, hist_area) do
+        tab = StateHelpers.active_tab(app)
+        data = AIChatPanel.history_data(app, tab, hist_area)
+
+        if data.max_scroll > 0 do
+          %{
+            target: :ai_history,
+            axis: :vertical,
+            rect: hist_area,
+            max_scroll: data.max_scroll,
+            pos: data.scroll_top,
+            arrows?: true
+          }
+        end
+      end
+    end
+  end
+
+  defp editor_scrollbar_meta(app, layout, x, y) do
+    ed_area = layout.editor
+
+    if on_vertical_edge?(x, y, ed_area) do
+      tab = StateHelpers.active_tab(app)
+
+      if tab do
+        {scroll_top, max_top} = SQLEditor.scroll_bounds(tab, ed_area)
+
+        if max_top > 0 do
+          %{
+            target: :editor,
+            axis: :vertical,
+            rect: ed_area,
+            max_scroll: max_top,
+            pos: scroll_top,
+            arrows?: true
+          }
+        end
+      end
+    end
+  end
+
+  defp hit_inspector_scrollbar(app, %{inspector_area: i_area}, x, y) when not is_nil(i_area) do
+    if on_vertical_edge?(x, y, i_area) do
+      grid = app.datagrid_state || DataGrid.new()
+      data = Renderer.inspector_data(app, grid, i_area)
+
+      val_hit =
+        if data.max_value_scroll > 0 and on_vertical_edge?(x, y, data.areas.value_area) do
+          v_pos = min(get_in(app, [:inspector, :value_scroll]) || 0, data.max_value_scroll)
+
+          hit_meta(x, y, %{
+            target: :inspector_value,
+            axis: :vertical,
+            rect: data.areas.value_area,
+            max_scroll: data.max_value_scroll,
+            pos: v_pos,
+            arrows?: true
+          })
+        end
+
+      val_hit ||
+        if data.areas.summary_area != nil and data.max_summary_scroll > 0 and
+             on_vertical_edge?(x, y, data.areas.summary_area) do
+          s_pos = min(get_in(app, [:inspector, :summary_scroll]) || 0, data.max_summary_scroll)
+
+          hit_meta(x, y, %{
+            target: :inspector_summary,
+            axis: :vertical,
+            rect: data.areas.summary_area,
+            max_scroll: data.max_summary_scroll,
+            pos: s_pos,
+            arrows?: true
+          })
+        end
+    end
+  end
+
+  defp hit_inspector_scrollbar(_app, _areas, _x, _y), do: nil
+
+  defp grid_v_scrollbar_meta(app, %{grid_area: g_area}, x, y) when not is_nil(g_area) do
+    if on_vertical_edge?(x, y, g_area) do
+      grid = app.datagrid_state || DataGrid.new()
+      {vh, _max_w} = DataGrid.viewport_dims(g_area)
+      total = DataGrid.effective_row_count(grid)
+      max_top = max(0, total - vh)
+
+      if max_top > 0 do
+        %{
+          target: :grid_v,
+          axis: :vertical,
+          rect: g_area,
+          max_scroll: max_top,
+          pos: min(grid.scroll_offset || 0, max_top),
+          arrows?: true
+        }
+      end
+    end
+  end
+
+  defp grid_v_scrollbar_meta(_app, _areas, _x, _y), do: nil
+
+  defp grid_h_scrollbar_meta(app, %{grid_area: g_area}, x, y) when not is_nil(g_area) do
+    if on_horizontal_edge?(x, y, g_area) do
+      grid = app.datagrid_state || DataGrid.new()
+      {_vh, max_w} = DataGrid.viewport_dims(g_area)
+      a_w = DataGrid.static_widths(grid)
+      max_off = DataGrid.max_col_offset(a_w, max_w)
+
+      if max_off > 0 do
+        %{
+          target: :grid_h,
+          axis: :horizontal,
+          rect: g_area,
+          max_scroll: max_off,
+          pos: min(grid.col_offset || 0, max_off),
+          arrows?: true
+        }
+      end
+    end
+  end
+
+  defp grid_h_scrollbar_meta(_app, _areas, _x, _y), do: nil
+
+  defp apply_scrollbar_pos(state, target, raw_pos, max_scroll) do
+    pos = raw_pos |> max(0) |> min(max_scroll)
+
+    case target do
+      :sidebar ->
+        if (state.sidebar.scroll_offset || 0) == pos,
+          do: state,
+          else: %{state | sidebar: %{state.sidebar | scroll_offset: pos}}
+
+      :schema_graph_v ->
+        if (state.schema_graph.scroll_y || 0) == pos,
+          do: state,
+          else: %{state | schema_graph: %{state.schema_graph | scroll_y: pos}}
+
+      :ai_history ->
+        if state.ai.history_scroll == pos,
+          do: state,
+          else: %{state | ai: %{state.ai | history_scroll: pos}}
+
+      :editor ->
+        case StateHelpers.active_tab(state) do
+          nil ->
+            state
+
+          tab ->
+            if Map.get(tab, :scroll_offset) == pos do
+              state
+            else
+              StateHelpers.update_tab_by_id(state, tab.id, &Map.put(&1, :scroll_offset, pos))
+            end
+        end
+
+      :inspector_value ->
+        if state.inspector.value_scroll == pos,
+          do: state,
+          else: StateHelpers.put_active_inspector(state, %{state.inspector | value_scroll: pos})
+
+      :inspector_summary ->
+        if state.inspector.summary_scroll == pos,
+          do: state,
+          else: StateHelpers.put_active_inspector(state, %{state.inspector | summary_scroll: pos})
+
+      :grid_v ->
+        grid = state.datagrid_state || DataGrid.new()
+        prev_pos = grid.scroll_offset || 0
+        layout = Renderer.layout_for(state)
+        %{grid_area: g_area} = Renderer.datagrid_areas(layout.datagrid, state)
+
+        {next_grid, vh} =
+          if g_area != nil do
+            {vh, _mw} = DataGrid.viewport_dims(g_area)
+            row_count = DataGrid.effective_row_count(grid)
+            max_row = max(0, row_count - 1)
+            {r, c} = grid.selected_cell || {0, 0}
+
+            new_r =
+              cond do
+                row_count == 0 -> 0
+                r < pos -> min(max_row, pos)
+                r >= pos + vh -> min(max_row, pos + vh - 1)
+                true -> min(max_row, r)
+              end
+
+            {%{grid | scroll_offset: pos, selected_cell: {new_r, c}}, vh}
+          else
+            {%{grid | scroll_offset: pos}, nil}
+          end
+
+        if next_grid == grid do
+          state
+        else
+          updated = StateHelpers.put_active_grid(state, next_grid)
+
+          if vh != nil and pos >= prev_pos and state.active_view in [:table_view, :query_view] do
+            Strata.UI.Handlers.Grid.maybe_load_more(updated, vh)
+          else
+            updated
+          end
+        end
+
+      :grid_h ->
+        grid = state.datagrid_state || DataGrid.new()
+        layout = Renderer.layout_for(state)
+        %{grid_area: g_area} = Renderer.datagrid_areas(layout.datagrid, state)
+
+        next_grid =
+          if g_area != nil do
+            {_vh, max_w} = DataGrid.viewport_dims(g_area)
+            all_w = DataGrid.static_widths(grid)
+            vis_count = max(1, length(DataGrid.column_widths_from_all_w(all_w, max_w, pos)))
+            max_col = max(0, length(grid.columns) - 1)
+            {r, c} = grid.selected_cell || {0, 0}
+            new_c = c |> max(pos) |> min(min(max_col, pos + vis_count - 1))
+            %{grid | col_offset: pos, selected_cell: {r, new_c}}
+          else
+            %{grid | col_offset: pos}
+          end
+
+        if next_grid == grid, do: state, else: StateHelpers.put_active_grid(state, next_grid)
+    end
+  end
+
+  @doc "Determines mouse cursor shape (`:grab`, `:grabbing`, `:pointer`, `:text`, `:default`) for `{x, y}`."
+  def pointer_for_position(%{scrollbar_drag: drag}, _x, _y) when not is_nil(drag), do: :grabbing
+
   def pointer_for_position(%{modals: [_ | _]} = app, x, y) do
     modal_area = Renderer.modal_area_for(app, app.window_size)
     if StateHelpers.inside_area?(x, y, modal_area), do: :pointer, else: :default
   end
 
   def pointer_for_position(app, x, y) do
+    case scrollbar_hit(app, x, y) do
+      %{hit: {:thumb, _, _}} -> :grab
+      %{hit: _} -> :pointer
+      nil -> pointer_for_pane(app, x, y)
+    end
+  end
+
+  defp pointer_for_pane(app, x, y) do
     layout = Renderer.layout_for(app)
     areas = Renderer.datagrid_areas(layout.datagrid, app)
     dd = Renderer.filter_dropdown_data(app, layout.datagrid)

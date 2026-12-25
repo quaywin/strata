@@ -10,6 +10,39 @@ defmodule Strata.UI.Renderer.SchemaGraph do
   alias Strata.UI.Renderer.Layout
   alias Strata.UI.State.SchemaGraphState
 
+  @doc "Returns `{clamped_scroll_y, max_scroll_y}` for `area`, reusing the cached graph layout."
+  @spec scroll_bounds(map(), map()) :: {non_neg_integer(), non_neg_integer()}
+  def scroll_bounds(app, %{width: w, height: h}) when w > 0 and h > 0 do
+    sg = Map.get(app, :schema_graph) || %SchemaGraphState{}
+
+    if sg.loading? or is_binary(sg.error) or is_nil(sg.raw_graph) or
+         Map.get(sg.raw_graph, :nodes, []) == [] do
+      {0, 0}
+    else
+      vp_w = max(10, w - 2)
+      vp_h = max(4, h - 2)
+      layout = cached_layout(sg, vp_w)
+
+      if layout.cards == [] do
+        {0, 0}
+      else
+        max_sy = max(0, layout.height - vp_h)
+        sy = max(0, min(max_sy, sg.scroll_y || 0))
+        {sy, max_sy}
+      end
+    end
+  end
+
+  def scroll_bounds(_app, _area), do: {0, 0}
+
+  defp cached_layout(sg, vp_w) do
+    Strata.UI.Cache.fetch_latest(
+      :strata_schema_graph_layout_cache,
+      {sg.profile_id, sg.raw_graph, vp_w, sg.filter || ""},
+      fn -> GraphEngine.build_layout(sg.raw_graph, vp_w, filter: sg.filter || "") end
+    )
+  end
+
   @doc "Renders the Schema Graph canvas widget list for `area`."
   def render(_app, nil), do: []
 
@@ -44,12 +77,7 @@ defmodule Strata.UI.Renderer.SchemaGraph do
            ], 0, 0}
 
         true ->
-          layout =
-            Strata.UI.Cache.fetch_latest(
-              :strata_schema_graph_layout_cache,
-              {sg.profile_id, sg.raw_graph, vp_w, sg.filter || ""},
-              fn -> GraphEngine.build_layout(sg.raw_graph, vp_w, filter: sg.filter || "") end
-            )
+          layout = cached_layout(sg, vp_w)
 
           if layout.cards == [] do
             {[

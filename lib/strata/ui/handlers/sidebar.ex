@@ -66,11 +66,13 @@ defmodule Strata.UI.Handlers.Sidebar do
           end
 
         statuses = Map.delete(state.connection_statuses, profile.id)
+        req_ids = Map.delete(Map.get(state, :schema_request_ids, %{}), profile.id)
 
         %{
           state
           | sidebar: %{state.sidebar | nodes: updated_nodes, selected_id: selected_id},
             connection_statuses: statuses,
+            schema_request_ids: req_ids,
             status_message: "🔌 Disconnected '#{profile.name}'"
         }
     end
@@ -188,27 +190,31 @@ defmodule Strata.UI.Handlers.Sidebar do
     all_profiles = StateHelpers.safe_list_profiles()
     default_expanded? = length(all_profiles) <= 1
 
-    {updated_nodes, updated_statuses} =
-      Enum.reduce(profiles, {state.sidebar.nodes, state.connection_statuses}, fn profile,
-                                                                                 {nodes_acc,
-                                                                                  statuses_acc} ->
-        loading = Sidebar.loading_node(profile, expanded?: default_expanded?)
+    base_req_ids = Map.get(state, :schema_request_ids, %{})
 
-        {upsert_connection_node(nodes_acc, profile.id, loading),
-         Map.put(statuses_acc, profile.id, :connecting)}
-      end)
+    {updated_nodes, updated_statuses, updated_req_ids} =
+      Enum.reduce(
+        profiles,
+        {state.sidebar.nodes, state.connection_statuses, base_req_ids},
+        fn profile, {nodes_acc, statuses_acc, req_acc} ->
+          loading = Sidebar.loading_node(profile, expanded?: default_expanded?)
+          req_id = make_ref()
 
-    Enum.each(profiles, fn profile ->
-      Strata.TaskRunner.start(fn ->
-        node = Strata.SchemaInspector.fetch_tree_nodes(profile, expanded?: default_expanded?)
-        send(caller, {:connection_schema_loaded, profile.id, node})
-      end)
-    end)
+          Strata.TaskRunner.start(fn ->
+            node = Strata.SchemaInspector.fetch_tree_nodes(profile, expanded?: default_expanded?)
+            send(caller, {:connection_schema_loaded, req_id, profile.id, node})
+          end)
+
+          {upsert_connection_node(nodes_acc, profile.id, loading),
+           Map.put(statuses_acc, profile.id, :connecting), Map.put(req_acc, profile.id, req_id)}
+        end
+      )
 
     %{
       state
       | sidebar: %{state.sidebar | nodes: updated_nodes},
-        connection_statuses: updated_statuses
+        connection_statuses: updated_statuses,
+        schema_request_ids: updated_req_ids
     }
   end
 
@@ -262,18 +268,33 @@ defmodule Strata.UI.Handlers.Sidebar do
       end
 
     updated_statuses = Map.put(state.connection_statuses, profile.id, :connecting)
+    req_id = make_ref()
+    updated_req_ids = Map.put(Map.get(state, :schema_request_ids, %{}), profile.id, req_id)
 
     Strata.TaskRunner.start(fn ->
       node = Strata.SchemaInspector.fetch_tree_nodes(profile, expanded?: true)
-      send(caller, {:connection_schema_loaded, profile.id, node})
+      send(caller, {:connection_schema_loaded, req_id, profile.id, node})
     end)
 
     %{
       state
       | sidebar: %{state.sidebar | nodes: updated_nodes},
         connection_statuses: updated_statuses,
+        schema_request_ids: updated_req_ids,
         status_message: "⏳ Connecting & loading schema for '#{profile.name}'..."
     }
+  end
+
+  @doc "Applies `:connection_schema_loaded` only when `req_id` matches the active request token."
+  def handle_schema_loaded(state, req_id, profile_id, new_node) do
+    if Map.get(Map.get(state, :schema_request_ids, %{}), profile_id) == req_id do
+      cleared =
+        Map.put(state, :schema_request_ids, Map.delete(state.schema_request_ids, profile_id))
+
+      {:apply, handle_schema_loaded(cleared, profile_id, new_node)}
+    else
+      :stale
+    end
   end
 
   @doc "Applies `:connection_schema_loaded` message to sidebar state and triggers column prefetch."

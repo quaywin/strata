@@ -198,6 +198,7 @@ defmodule Strata.UI.Components.AIChatPanel do
     applied_id = tab && Map.get(tab, :ai_applied_msg_id)
     inner_w = max(10, history_area.width - 3)
     viewport_h = max(1, history_area.height - 2)
+    panel_focus = get_in(app, [:ai, :panel_focus])
 
     selected_idx =
       case get_in(app, [:ai, :selected_msg_idx]) do
@@ -211,53 +212,61 @@ defmodule Strata.UI.Components.AIChatPanel do
           nil
       end
 
-    {rev_lines, rev_ranges, total_lines} =
-      if messages == [] do
-        empty = [
-          Line.new([
-            Span.new("Ask AI to generate or refine SQL.", style: %Style{fg: :dark_gray})
-          ]),
-          Line.new([
-            Span.new("Schema of your active table &", style: %Style{fg: :dark_gray})
-          ]),
-          Line.new([
-            Span.new("FK tables is included automatically.", style: %Style{fg: :dark_gray})
-          ]),
-          Line.new([]),
-          Line.new([
-            Span.new("Tips:", style: %Style{fg: :cyan, modifiers: [:bold]})
-          ]),
-          Line.new([
-            Span.new("• enter in Ask box sends request", style: %Style{fg: :gray})
-          ]),
-          Line.new([
-            Span.new("• ↑ jumps to past AI turns", style: %Style{fg: :gray})
-          ]),
-          Line.new([
-            Span.new("• enter/click turn re-applies SQL", style: %Style{fg: :gray})
-          ])
-        ]
+    cache_key =
+      {tab && Map.get(tab, :id), messages, applied_id, selected_idx, panel_focus, inner_w}
 
-        {Enum.reverse(empty), [], length(empty)}
-      else
-        messages
-        |> Enum.with_index()
-        |> Enum.reduce({[], [], 0}, fn {msg, idx}, {acc_lines, acc_ranges, line_cursor} ->
-          selected? = idx == selected_idx and get_in(app, [:ai, :panel_focus]) == :history
-          applied? = is_binary(applied_id) and Map.get(msg, :id) == applied_id
-          last? = idx == length(messages) - 1
+    {lines, turn_ranges, total_lines} =
+      Strata.UI.Cache.fetch_latest(:strata_ai_history_cache, cache_key, fn ->
+        {rev_lines, rev_ranges, tot_lines} =
+          if messages == [] do
+            empty = [
+              Line.new([
+                Span.new("Ask AI to generate or refine SQL.", style: %Style{fg: :dark_gray})
+              ]),
+              Line.new([
+                Span.new("Schema of your active table &", style: %Style{fg: :dark_gray})
+              ]),
+              Line.new([
+                Span.new("FK tables is included automatically.", style: %Style{fg: :dark_gray})
+              ]),
+              Line.new([]),
+              Line.new([
+                Span.new("Tips:", style: %Style{fg: :cyan, modifiers: [:bold]})
+              ]),
+              Line.new([
+                Span.new("• enter in Ask box sends request", style: %Style{fg: :gray})
+              ]),
+              Line.new([
+                Span.new("• ↑ jumps to past AI turns", style: %Style{fg: :gray})
+              ]),
+              Line.new([
+                Span.new("• enter/click turn re-applies SQL", style: %Style{fg: :gray})
+              ])
+            ]
 
-          turn_lines =
-            build_turn_lines(msg, idx + 1, inner_w, selected?, applied?, not last?)
+            {Enum.reverse(empty), [], length(empty)}
+          else
+            msg_count = length(messages)
 
-          cnt = length(turn_lines)
-          range = {idx, line_cursor, line_cursor + cnt - 1}
-          {Enum.reverse(turn_lines) ++ acc_lines, [range | acc_ranges], line_cursor + cnt}
-        end)
-      end
+            messages
+            |> Enum.with_index()
+            |> Enum.reduce({[], [], 0}, fn {msg, idx}, {acc_lines, acc_ranges, line_cursor} ->
+              selected? = idx == selected_idx and panel_focus == :history
+              applied? = is_binary(applied_id) and Map.get(msg, :id) == applied_id
+              last? = idx == msg_count - 1
 
-    lines = Enum.reverse(rev_lines)
-    turn_ranges = Enum.reverse(rev_ranges)
+              turn_lines =
+                build_turn_lines(msg, idx + 1, inner_w, selected?, applied?, not last?)
+
+              cnt = length(turn_lines)
+              range = {idx, line_cursor, line_cursor + cnt - 1}
+              {Enum.reverse(turn_lines) ++ acc_lines, [range | acc_ranges], line_cursor + cnt}
+            end)
+          end
+
+        {Enum.reverse(rev_lines), Enum.reverse(rev_ranges), tot_lines}
+      end)
+
     max_scroll = max(0, total_lines - viewport_h)
 
     raw_scroll =
@@ -338,11 +347,26 @@ defmodule Strata.UI.Components.AIChatPanel do
 
     hist_rect = to_rect(hist_area)
 
+    hist_titles =
+      if hist_data.max_scroll > 0 do
+        [
+          %ExRatatui.Widgets.Block.Title{
+            content: " #{hist_data.scroll_top + 1}/#{hist_data.total_lines} ",
+            position: :bottom,
+            alignment: :right,
+            style: %Style{fg: :magenta}
+          }
+        ]
+      else
+        []
+      end
+
     hist_widget =
       {%Paragraph{
          text: visible_lines,
          block: %Block{
            title: hist_title,
+           titles: hist_titles,
            borders: [:all],
            border_type: :rounded,
            border_style: %Style{fg: hist_border_fg}

@@ -274,18 +274,23 @@ defmodule Strata.UI.Renderer do
       }
     }
 
-    scrollbar_widget = %ExRatatui.Widgets.Scrollbar{
-      orientation: :vertical_right,
-      content_length: max(1, max_offset),
-      position: clamped_offset,
-      thumb_symbol: "┃",
-      track_symbol: "│",
-      thumb_style: %Style{fg: :yellow},
-      track_style: %Style{fg: :dark_gray}
-    }
-
     rect = Layout.to_rect(area)
-    [{list_widget, rect}, {scrollbar_widget, rect}]
+
+    if max_offset > 0 do
+      scrollbar_widget = %ExRatatui.Widgets.Scrollbar{
+        orientation: :vertical_right,
+        content_length: max_offset,
+        position: clamped_offset,
+        thumb_symbol: "┃",
+        track_symbol: "│",
+        thumb_style: %Style{fg: :yellow},
+        track_style: %Style{fg: :dark_gray}
+      }
+
+      [{list_widget, rect}, {scrollbar_widget, rect}]
+    else
+      [{list_widget, rect}]
+    end
   end
 
   defp render_footer(app, area) do

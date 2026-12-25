@@ -55,11 +55,46 @@ defmodule Strata.UI.Renderer.Editor do
         end)
 
       editor_title = build_editor_title(app, diagnostics)
+      {cur_r, cur_c} = (active_tab && active_tab.cursor) || {0, 0}
+
+      editor_bottom_label =
+        if total_v_lines > viewport_h do
+          " Ln #{cur_r + 1}:#{cur_c + 1} · #{scroll_top + 1}/#{total_v_lines} "
+        else
+          " Ln #{cur_r + 1}:#{cur_c + 1} "
+        end
+
+      editor_titles =
+        cond do
+          area.height >= 3 and area.width >= 44 ->
+            [
+              %ExRatatui.Widgets.Block.Title{
+                content: editor_bottom_label,
+                position: :bottom,
+                alignment: :left,
+                style: %Style{fg: :dark_gray}
+              }
+            ]
+
+          area.height >= 3 and area.width >= 34 ->
+            [
+              %ExRatatui.Widgets.Block.Title{
+                content: " Ln #{cur_r + 1}:#{cur_c + 1} ",
+                position: :bottom,
+                alignment: :left,
+                style: %Style{fg: :dark_gray}
+              }
+            ]
+
+          true ->
+            []
+        end
 
       paragraph_widget = %ExRatatui.Widgets.Paragraph{
         text: styled_lines,
         block: %ExRatatui.Widgets.Block{
           title: editor_title,
+          titles: editor_titles,
           borders: [:all],
           border_type: :rounded,
           border_style: %Style{fg: fg}

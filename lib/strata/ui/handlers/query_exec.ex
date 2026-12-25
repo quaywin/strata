@@ -133,21 +133,43 @@ defmodule Strata.UI.Handlers.QueryExec do
 
     if tab && Map.get(tab, :query_running?, false) do
       profile = StateHelpers.resolve_tab_profile(app, tab)
+      caller = self()
+      tab_id = tab.id
 
-      if profile do
-        Strata.TaskRunner.start(fn ->
-          _ = Strata.ConnectionWorker.cancel_active_query(profile)
-        end)
-      end
+      status =
+        if profile do
+          Strata.TaskRunner.start(fn ->
+            res = Strata.ConnectionWorker.cancel_active_query(profile)
+            send(caller, {:query_cancel_finished, tab_id, res})
+          end)
+
+          "⏳ Cancelling active SQL query..."
+        else
+          "🛑 Cancelled active SQL query"
+        end
 
       app
-      |> StateHelpers.update_tab_by_id(tab.id, fn t ->
+      |> StateHelpers.update_tab_by_id(tab_id, fn t ->
         Map.merge(t, %{query_running?: false, query_request_id: nil})
       end)
-      |> Map.put(:status_message, "🛑 Cancelled active SQL query")
+      |> Map.put(:status_message, status)
     else
       app
     end
+  end
+
+  @doc "Updates status message when asynchronous backend query cancellation completes."
+  def handle_cancel_finished(state, _tab_id, :ok) do
+    %{state | status_message: "🛑 Cancelled active SQL query"}
+  end
+
+  def handle_cancel_finished(state, _tab_id, {:error, :cancel_not_supported}) do
+    %{state | status_message: "⚠️ Stopped locally (backend cancel not supported)"}
+  end
+
+  def handle_cancel_finished(state, _tab_id, {:error, reason}) do
+    msg = Strata.Formatter.format_error(reason)
+    %{state | status_message: "⚠️ Backend cancel failed: #{msg}"}
   end
 
   @doc "Applies `:sql_query_finished` message onto state and optionally triggers schema refresh."

@@ -39,7 +39,14 @@ defmodule Strata.UI.App do
           status_message: String.t(),
           scroll_lock: {atom(), integer(), integer()} | nil,
           connection_statuses: map(),
+          schema_request_ids: map(),
           last_grid_click: {{non_neg_integer(), non_neg_integer()}, integer()} | nil,
+          last_text_click: {{non_neg_integer(), non_neg_integer()}, pos_integer(), integer()} | nil,
+          scrollbar_drag: map() | nil,
+          scrollbar_hold: map() | nil,
+          last_ui_render_ms: integer() | nil,
+          pending_ui_render?: boolean(),
+          ui_flush_timer: reference() | nil,
           terminal: boolean(),
           throbber_step: non_neg_integer(),
           throbber_timer: reference() | nil,
@@ -78,7 +85,14 @@ defmodule Strata.UI.App do
             status_message: "Ready",
             scroll_lock: nil,
             connection_statuses: %{},
+            schema_request_ids: %{},
             last_grid_click: nil,
+            last_text_click: nil,
+            scrollbar_drag: nil,
+            scrollbar_hold: nil,
+            last_ui_render_ms: nil,
+            pending_ui_render?: false,
+            ui_flush_timer: nil,
             terminal: false,
             throbber_step: 0,
             throbber_timer: nil,
@@ -100,6 +114,7 @@ defmodule Strata.UI.App do
             quit_requested?: false
 
   @env Application.compile_env(:strata, :env, :prod)
+  @ui_frame_ms 16
 
   # --- Public API Delegates ---
 
@@ -310,12 +325,17 @@ defmodule Strata.UI.App do
 
   @impl true
   def handle_event(%ExRatatui.Event.Resize{width: w, height: h}, state) do
-    {:noreply,
-     %{
-       state
-       | window_size: {w, h},
-         selection: %Strata.UI.State.SelectionState{}
-     }}
+    new_state =
+      %{
+        state
+        | window_size: {w, h},
+          scrollbar_drag: nil,
+          selection: %Strata.UI.State.SelectionState{}
+      }
+      |> Strata.UI.Handlers.Mouse.cancel_scrollbar_hold()
+      |> reset_pending_flush()
+
+    {:noreply, new_state}
   end
 
   def handle_event(%ExRatatui.Event.Key{kind: "release"}, state) do
@@ -342,33 +362,70 @@ defmodule Strata.UI.App do
         {:noreply, state, render?: false, pointer: Input.pointer_for_position(state, col, row)}
 
       kind_str in ["down", "click"] and left_button? ->
-        had_sel? = state.selection.text_selection != nil
+        case Strata.UI.Handlers.Mouse.try_scrollbar_down(state, col, row) do
+          {:drag, sb_state} ->
+            {:noreply, reset_pending_flush(sb_state), pointer: :grabbing}
 
-        new_state = %{
-          state
-          | selection: %Strata.UI.State.SelectionState{drag_anchor: {col, row}},
-            update_info: nil,
-            quit_armed?: false
-        }
+          {:jump, sb_state} ->
+            flushed = reset_pending_flush(sb_state)
+            {:noreply, flushed, pointer: Input.pointer_for_position(flushed, col, row)}
 
-        {:noreply, new_state,
-         render?: had_sel?, pointer: Input.pointer_for_position(new_state, col, row)}
+          :none ->
+            had_sel? = state.selection.text_selection != nil
+
+            new_state =
+              %{
+                state
+                | selection: %Strata.UI.State.SelectionState{drag_anchor: {col, row}},
+                  scrollbar_drag: nil,
+                  update_info: nil,
+                  quit_armed?: false
+              }
+              |> Strata.UI.Handlers.Mouse.cancel_scrollbar_hold()
+
+            new_state = if had_sel?, do: reset_pending_flush(new_state), else: new_state
+
+            {:noreply, new_state,
+             render?: had_sel?, pointer: Input.pointer_for_position(new_state, col, row)}
+        end
 
       kind_str == "drag" and left_button? ->
         latest_drag = Input.drain_drag_events({:drag, col, row})
-        new_state = Input.handle_drag_select(state, latest_drag)
-        {:noreply, new_state, pointer: Input.pointer_for_position(new_state, col, row)}
+        {:drag, lx, ly} = latest_drag
+
+        if state.scrollbar_drag != nil do
+          new_state = Strata.UI.Handlers.Mouse.handle_scrollbar_drag(state, lx, ly)
+          {coalesced, render?} = maybe_coalesce_render(new_state, new_state != state)
+          {:noreply, coalesced, render?: render?, pointer: :grabbing}
+        else
+          new_state = Input.handle_drag_select(state, latest_drag)
+          {coalesced, render?} = maybe_coalesce_render(new_state, new_state != state)
+
+          {:noreply, coalesced,
+           render?: render?, pointer: Input.pointer_for_position(coalesced, lx, ly)}
+        end
 
       kind_str == "up" and left_button? ->
-        new_state =
-          state
-          |> Map.put(:quit_armed?, false)
-          |> Input.handle_drag_finish(col, row)
+        state = Strata.UI.Handlers.Mouse.cancel_scrollbar_hold(state)
 
-        if new_state.quit_requested? do
-          {:stop, new_state}
-        else
+        if state.scrollbar_drag != nil do
+          new_state =
+            %{state | scrollbar_drag: nil, quit_armed?: false}
+            |> reset_pending_flush()
+
           {:noreply, new_state, pointer: Input.pointer_for_position(new_state, col, row)}
+        else
+          new_state =
+            state
+            |> Map.put(:quit_armed?, false)
+            |> Input.handle_drag_finish(col, row)
+            |> reset_pending_flush()
+
+          if new_state.quit_requested? do
+            {:stop, new_state}
+          else
+            {:noreply, new_state, pointer: Input.pointer_for_position(new_state, col, row)}
+          end
         end
 
       kind_str in ["down", "click", "drag", "up"] ->
@@ -403,8 +460,10 @@ defmodule Strata.UI.App do
               {Input.handle_mouse(state, event), true}
           end
 
-        {:noreply, new_state,
-         render?: should_render?, pointer: Input.pointer_for_position(new_state, col, row)}
+        {coalesced, render?} = maybe_coalesce_render(new_state, should_render?)
+
+        {:noreply, coalesced,
+         render?: render?, pointer: Input.pointer_for_position(coalesced, col, row)}
     end
   end
 
@@ -425,6 +484,14 @@ defmodule Strata.UI.App do
       end
 
     if restored?, do: {:noreply, state}, else: {:noreply, state, render?: false}
+  end
+
+  def handle_info({:connection_schema_loaded, req_id, profile_id, new_node}, state)
+      when is_binary(profile_id) do
+    case SidebarHandler.handle_schema_loaded(state, req_id, profile_id, new_node) do
+      {:apply, next_state} -> {:noreply, next_state}
+      :stale -> {:noreply, state, render?: false}
+    end
   end
 
   def handle_info({:connection_schema_loaded, profile_id, new_node}, state)
@@ -557,6 +624,10 @@ defmodule Strata.UI.App do
     {:noreply, Grid.handle_sql_query_finished(state, tab_id, elapsed, profile, ddl?, result)}
   end
 
+  def handle_info({:query_cancel_finished, tab_id, res}, state) do
+    {:noreply, Strata.UI.Handlers.QueryExec.handle_cancel_finished(state, tab_id, res)}
+  end
+
   def handle_info({:explain_query_finished, tab_id, result}, state) do
     {:noreply, Grid.handle_explain_query_finished(state, tab_id, result)}
   end
@@ -614,7 +685,56 @@ defmodule Strata.UI.App do
     end
   end
 
+  def handle_info({:scrollbar_hold_tick, ref}, state) do
+    {next_state, render?} = Strata.UI.Handlers.Mouse.step_scrollbar_hold(state, ref)
+    {:noreply, next_state, render?: render?}
+  end
+
+  def handle_info(:flush_ui_frame, state) do
+    if state.pending_ui_render? do
+      now = System.monotonic_time(:millisecond)
+      {:noreply, %{state | ui_flush_timer: nil, pending_ui_render?: false, last_ui_render_ms: now}}
+    else
+      {:noreply, %{state | ui_flush_timer: nil}, render?: false}
+    end
+  end
+
   def handle_info(_msg, state), do: {:noreply, state, render?: false}
+
+  # Leading + trailing 16ms frame coalescing for high-frequency mouse bursts.
+  defp reset_pending_flush(state) do
+    if is_reference(state.ui_flush_timer), do: Process.cancel_timer(state.ui_flush_timer)
+
+    %{
+      state
+      | last_ui_render_ms: System.monotonic_time(:millisecond),
+        pending_ui_render?: false,
+        ui_flush_timer: nil
+    }
+  end
+
+  defp maybe_coalesce_render(state, false), do: {state, false}
+
+  defp maybe_coalesce_render(state, true) do
+    now = System.monotonic_time(:millisecond)
+    last = state.last_ui_render_ms
+
+    if is_nil(last) or now - last >= @ui_frame_ms do
+      if is_reference(state.ui_flush_timer), do: Process.cancel_timer(state.ui_flush_timer)
+
+      {%{state | last_ui_render_ms: now, pending_ui_render?: false, ui_flush_timer: nil}, true}
+    else
+      timer =
+        if is_reference(state.ui_flush_timer) do
+          state.ui_flush_timer
+        else
+          delay = max(1, @ui_frame_ms - (now - last))
+          Process.send_after(self(), :flush_ui_frame, delay)
+        end
+
+      {%{state | pending_ui_render?: true, ui_flush_timer: timer}, false}
+    end
+  end
 
   @impl true
   def render(state, frame) do

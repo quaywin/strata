@@ -1,20 +1,30 @@
 defmodule Strata.SSHTunnel do
   @moduledoc """
-  Manages SSH port forwarding using Erlang's :ssh application.
+  Manages SSH port forwarding using Erlang's `:ssh` application with TCP keepalive,
+  disconnect notification, periodic liveness checks, and crash-safe shutdown.
   """
-  use GenServer
+  use GenServer, restart: :temporary
 
   alias Strata.SSHProfile
+
+  @keepalive_interval_ms 15_000
 
   @doc """
   Starts an SSH tunnel GenServer process.
   Options:
-    - `:ssh_profile` - Strata.SSHProfile struct (required)
-    - `:target_host` - String target host (default "127.0.0.1")
+    - `:ssh_profile` - `Strata.SSHProfile` struct (required)
+    - `:target_host` - String target host (default `"127.0.0.1"`)
     - `:target_port` - Integer target port (required)
+    - `:name` - Optional registered name (e.g. `{:via, Registry, ...}`)
   """
   def start_link(opts) when is_list(opts) do
-    GenServer.start_link(__MODULE__, opts)
+    {name_opt, worker_opts} = Keyword.pop(opts, :name)
+
+    if name_opt do
+      GenServer.start_link(__MODULE__, worker_opts, name: name_opt)
+    else
+      GenServer.start_link(__MODULE__, worker_opts)
+    end
   end
 
   @doc """
@@ -32,7 +42,7 @@ defmodule Strata.SSHTunnel do
             {:ok, port, pid}
 
           {:error, reason} ->
-            GenServer.stop(pid)
+            stop(pid)
             {:error, reason}
         end
 
@@ -41,13 +51,25 @@ defmodule Strata.SSHTunnel do
     end
   end
 
+  @doc "Returns `{:ok, local_port}` or `{:error, reason}` if the tunnel exited or timed out."
   def get_port(pid) when is_pid(pid) do
-    GenServer.call(pid, :get_port)
+    GenServer.call(pid, :get_port, 5_000)
+  catch
+    :exit, reason -> {:error, reason}
   end
 
+  @doc "Stops a running SSH tunnel safely even if it has already exited."
   def stop(pid) when is_pid(pid) do
-    GenServer.stop(pid)
+    if Process.alive?(pid) do
+      GenServer.stop(pid)
+    else
+      :ok
+    end
+  catch
+    :exit, _ -> :ok
   end
+
+  def stop(_), do: :ok
 
   # GenServer Callbacks
 
@@ -61,8 +83,9 @@ defmodule Strata.SSHTunnel do
 
     host_charlist = String.to_charlist(ssh_profile.host)
     port = ssh_profile.port || 22
+    self_pid = self()
 
-    ssh_opts = build_ssh_opts(ssh_profile)
+    ssh_opts = build_ssh_opts(ssh_profile, self_pid)
 
     case :ssh.connect(host_charlist, port, ssh_opts, 5000) do
       {:ok, conn_ref} ->
@@ -76,16 +99,21 @@ defmodule Strata.SSHTunnel do
                target_port
              ) do
           {:ok, local_port} ->
+            conn_mon = if is_pid(conn_ref), do: Process.monitor(conn_ref), else: nil
+            timer = Process.send_after(self(), :keepalive_tick, @keepalive_interval_ms)
+
             {:ok,
              %{
                conn_ref: conn_ref,
+               conn_mon: conn_mon,
+               keepalive_timer: timer,
                local_port: local_port,
                target_host: target_host,
                target_port: target_port
              }}
 
           {:error, reason} ->
-            :ssh.close(conn_ref)
+            safe_ssh_close(conn_ref)
             {:stop, reason}
         end
 
@@ -100,19 +128,60 @@ defmodule Strata.SSHTunnel do
   end
 
   @impl true
+  def handle_info(:ssh_disconnected, state) do
+    {:stop, :ssh_disconnected, %{state | conn_ref: nil}}
+  end
+
+  def handle_info({:DOWN, mon, :process, _pid, reason}, %{conn_mon: mon} = state)
+      when is_reference(mon) do
+    {:stop, {:ssh_disconnected, reason}, %{state | conn_ref: nil, conn_mon: nil}}
+  end
+
+  def handle_info(:keepalive_tick, %{conn_ref: conn_ref} = state) when not is_nil(conn_ref) do
+    alive? =
+      try do
+        match?([_ | _], :ssh.connection_info(conn_ref, [:client_version]))
+      catch
+        _, _ -> false
+      end
+
+    if alive? do
+      timer = Process.send_after(self(), :keepalive_tick, @keepalive_interval_ms)
+      {:noreply, %{state | keepalive_timer: timer}}
+    else
+      {:stop, :ssh_keepalive_failed, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
   def terminate(_reason, state) do
-    if Map.has_key?(state, :conn_ref) and state.conn_ref != nil do
-      :ssh.close(state.conn_ref)
+    if is_reference(Map.get(state, :keepalive_timer)) do
+      Process.cancel_timer(state.keepalive_timer)
+    end
+
+    if Map.get(state, :conn_ref) != nil do
+      safe_ssh_close(state.conn_ref)
     end
 
     :ok
   end
 
-  defp build_ssh_opts(%SSHProfile{} = profile) do
+  defp safe_ssh_close(conn_ref) do
+    :ssh.close(conn_ref)
+  catch
+    _, _ -> :ok
+  end
+
+  defp build_ssh_opts(%SSHProfile{} = profile, self_pid) do
     opts = [
+      # Kept true by default for zero-friction first-time connects; consider opt-in strict known_hosts later.
       silently_accept_hosts: true,
       user_interaction: false,
-      connect_timeout: 5000
+      connect_timeout: 5000,
+      keepalive: true,
+      disconnectfun: fn _reason -> send(self_pid, :ssh_disconnected) end
     ]
 
     opts =

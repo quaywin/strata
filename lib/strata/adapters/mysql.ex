@@ -14,9 +14,14 @@ defmodule Strata.Adapter.MySQL do
 
   @impl true
   def connect(%ConnectionProfile{} = profile, host, port) do
+    connect(profile, host, port, [])
+  end
+
+  @doc "Connects to MySQL / MariaDB with optional driver overrides (e.g. `:after_connect`)."
+  def connect(%ConnectionProfile{} = profile, host, port, opts) when is_list(opts) do
     _ = Application.ensure_all_started(:myxql)
 
-    case MyXQL.start_link(mysql_opts(profile, host, port)) do
+    case MyXQL.start_link(mysql_opts(profile, host, port, opts)) do
       {:ok, pid} -> {:ok, pid}
       {:error, reason} -> {:error, reason}
     end
@@ -77,18 +82,51 @@ defmodule Strata.Adapter.MySQL do
     end
   end
 
-  defp mysql_opts(%ConnectionProfile{} = profile, host, port) do
-    [
+  @doc false
+  def mysql_opts(%ConnectionProfile{} = profile, host, port, extra_opts \\ []) do
+    profile_opts =
+      profile.options
+      |> Kernel.||(%{})
+      |> Map.drop([:safety_mode, :environment])
+      |> Map.to_list()
+
+    base = [
       hostname: host || "localhost",
       port: port || default_port(),
       username: profile.username || "root",
       password: profile.password || "",
       database: profile.database
-    ] ++
-      (profile.options
-       |> Kernel.||(%{})
-       |> Map.drop([:safety_mode, :environment])
-       |> Map.to_list())
+    ]
+
+    (base ++ profile_opts)
+    |> Keyword.merge(extra_opts)
+    |> Keyword.put_new(:pool_size, 2)
+    |> Keyword.put_new(:connect_timeout, 5_000)
+    |> Keyword.update(:socket_options, [keepalive: true], &merge_keepalive/1)
+  end
+
+  defp merge_keepalive(sock_opts) when is_list(sock_opts) do
+    if Keyword.keyword?(sock_opts) do
+      Keyword.put_new(sock_opts, :keepalive, true)
+    else
+      if :keepalive in sock_opts, do: sock_opts, else: [{:keepalive, true} | sock_opts]
+    end
+  end
+
+  defp merge_keepalive(other), do: other
+
+  @impl true
+  def execute_transaction(conn, []) when is_pid(conn), do: {:ok, 0}
+
+  def execute_transaction(conn, statements) when is_pid(conn) and is_list(statements) do
+    MyXQL.transaction(conn, fn tx_conn ->
+      Enum.reduce(statements, 0, fn {sql, params}, count ->
+        case MyXQL.query(tx_conn, sql, params) do
+          {:ok, _res} -> count + 1
+          {:error, reason} -> DBConnection.rollback(tx_conn, reason)
+        end
+      end)
+    end)
   end
 
   @impl true

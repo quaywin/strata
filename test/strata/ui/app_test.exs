@@ -2062,8 +2062,8 @@ defmodule Strata.UI.AppTest do
 
       auto_id = auto_prof.id
       manual_id = manual_prof.id
-      assert_receive {:connection_schema_loaded, ^auto_id, _loaded_node}, 5_000
-      refute_receive {:connection_schema_loaded, ^manual_id, _}, 100
+      assert_receive {:connection_schema_loaded, _auto_req, ^auto_id, _loaded_node}, 5_000
+      refute_receive {:connection_schema_loaded, _manual_req, ^manual_id, _}, 100
 
       assert {:error, :not_found} = Strata.ConnectionSupervisor.lookup_worker(manual_prof.id)
       assert bootstrapped.connection_statuses[manual_prof.id] == nil
@@ -2078,11 +2078,18 @@ defmodule Strata.UI.AppTest do
       assert connecting_app.connection_statuses[manual_prof.id] == :connecting
       assert connecting_app.status_message =~ "Connecting"
 
-      assert_receive {:connection_schema_loaded, m_id, loaded_manual_node}, 5_000
+      assert_receive {:connection_schema_loaded, m_req, m_id, loaded_manual_node}, 5_000
       assert m_id == manual_prof.id
 
+      # Stale request token is ignored without rendering or mutating state
+      {:noreply, stale_app, stale_opts} =
+        App.handle_info({:connection_schema_loaded, make_ref(), m_id, loaded_manual_node}, connecting_app)
+
+      assert stale_opts[:render?] == false
+      assert stale_app.connection_statuses[manual_prof.id] == :connecting
+
       {:noreply, connected_app} =
-        App.handle_info({:connection_schema_loaded, m_id, loaded_manual_node}, connecting_app)
+        App.handle_info({:connection_schema_loaded, m_req, m_id, loaded_manual_node}, connecting_app)
 
       assert {:ok, _worker} = Strata.ConnectionSupervisor.lookup_worker(manual_prof.id)
       assert connected_app.connection_statuses[manual_prof.id] == :connected

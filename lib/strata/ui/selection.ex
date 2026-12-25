@@ -10,6 +10,19 @@ defmodule Strata.UI.Selection do
   alias ExRatatui.Widgets.Paragraph
   alias Strata.UI.Renderer
 
+  @token_patterns [
+    # UUID
+    ~r/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/,
+    # URL (exclude trailing sentence punctuation)
+    ~r|https?://[^\s"'<>)\]}]*[^\s"'<>)\]},;.!?]|,
+    # Bracketed IPv6 with optional port
+    ~r/\[[0-9a-fA-F:]+\](?::\d{1,5})?/,
+    # IPv4 (0..255 octets) with optional port or CIDR
+    ~r/\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5}|\/\d{1,2})?\b/,
+    # Path (require left boundary so "a/b/c" does not match "/b/c")
+    ~r/(?:^|[\s=:'"(,;\[\{])(\/(?:[^\s"'<>:,;)\]}]+))/
+  ]
+
   @type point :: {non_neg_integer(), non_neg_integer()}
   @type bounds :: %{
           min_x: non_neg_integer(),
@@ -416,5 +429,217 @@ defmodule Strata.UI.Selection do
     |> Enum.reverse()
     |> Enum.drop_while(&(&1.text == ""))
     |> Enum.reverse()
+  end
+
+  @doc """
+  Finds `{start_col, end_col_inclusive}` for the smart token under `col`
+  (UUID -> URL -> IP -> Path -> `key=value` value -> word).
+  """
+  @spec smart_token_bounds(String.t(), integer()) :: {non_neg_integer(), non_neg_integer()} | nil
+  def smart_token_bounds("", _col), do: nil
+
+  def smart_token_bounds(text, col) when is_binary(text) and is_integer(col) do
+    len = String.length(text)
+
+    if len == 0 do
+      nil
+    else
+      target = col |> max(0) |> min(len - 1)
+
+      match_from_patterns(text, target) ||
+        match_kv_value(text, target) ||
+        match_word(text, target)
+    end
+  end
+
+  @doc """
+  Extracts text selected by a double-click (smart token) or triple-click (full line)
+  at screen coordinates `{x, y}`, joining soft-wrapped continuation lines via
+  `screen.wrap_regions` and mapping wide-character display columns accurately.
+  """
+  @spec extract_multi_click(map(), point(), 2 | 3) :: String.t()
+  def extract_multi_click(app, {x, y}, click_count) when click_count in [2, 3] do
+    screen = capture_screen(app)
+    bounds = bounds_for_anchor(app, {x, y})
+
+    if y < bounds.min_y or y > bounds.max_y or x < bounds.min_x or x > bounds.max_x do
+      ""
+    else
+      region_rows = Map.get(Map.get(screen, :wrap_regions, %{}), bounds, %{})
+      row_meta = Map.get(region_rows, y)
+
+      if click_count == 2 and row_meta != nil and x > row_meta.content_end_x do
+        ""
+      else
+        {start_y, end_y} = logical_line_row_range(region_rows, y, bounds)
+        {logical_line, rel_col} = join_logical_line_with_col(screen.rows, region_rows, bounds, start_y, end_y, x, y)
+
+        case click_count do
+          3 ->
+            String.trim(logical_line)
+
+          2 ->
+            case smart_token_bounds(logical_line, rel_col) do
+              {s, e} -> logical_line |> String.slice(s, e - s + 1) |> String.trim()
+              nil -> ""
+            end
+        end
+      end
+    end
+  end
+
+  defp logical_line_row_range(region_rows, y, bounds) do
+    start_y = expand_wrap_up(region_rows, y, bounds.min_y)
+    end_y = expand_wrap_down(region_rows, y, bounds.max_y)
+    {start_y, end_y}
+  end
+
+  defp expand_wrap_up(region_rows, cur_y, min_y) when cur_y > min_y do
+    case Map.get(region_rows, cur_y) do
+      %{continued?: true} -> expand_wrap_up(region_rows, cur_y - 1, min_y)
+      _ -> cur_y
+    end
+  end
+
+  defp expand_wrap_up(_region_rows, cur_y, _min_y), do: cur_y
+
+  defp expand_wrap_down(region_rows, cur_y, max_y) when cur_y < max_y do
+    case Map.get(region_rows, cur_y + 1) do
+      %{continued?: true} -> expand_wrap_down(region_rows, cur_y + 1, max_y)
+      _ -> cur_y
+    end
+  end
+
+  defp expand_wrap_down(_region_rows, cur_y, _max_y), do: cur_y
+
+  defp join_logical_line_with_col(rows, region_rows, bounds, start_y, end_y, target_x, target_y) do
+    {parts, rel_col, _offset} =
+      Enum.reduce(start_y..end_y, {[], 0, 0}, fn ry, {acc, found_col, char_offset} ->
+        row_map = Map.get(rows, ry, %{})
+        meta = Map.get(region_rows, ry)
+        row_end_x = if meta != nil, do: meta.content_end_x, else: bounds.max_x
+
+        {seg_text, seg_len, seg_target_col} =
+          read_row_with_col(row_map, bounds.min_x, row_end_x, ry == target_y, target_x)
+
+        next_col =
+          if ry == target_y do
+            char_offset + seg_target_col
+          else
+            found_col
+          end
+
+        {[seg_text | acc], next_col, char_offset + seg_len}
+      end)
+
+    {parts |> Enum.reverse() |> IO.iodata_to_binary(), rel_col}
+  end
+
+  defp read_row_with_col(_row_map, min_x, end_x, _is_target?, _target_x) when end_x < min_x do
+    {"", 0, 0}
+  end
+
+  defp read_row_with_col(row_map, min_x, end_x, is_target?, target_x) do
+    {chars, len, target_col} =
+      Enum.reduce(min_x..end_x, {[], 0, 0}, fn col, {acc, count, tcol} ->
+        cell = Map.get(row_map, col, " ")
+
+        cond do
+          cell == "" ->
+            {acc, count, tcol}
+
+          is_target? and col <= target_x ->
+            {[cell | acc], count + 1, count}
+
+          true ->
+            {[cell | acc], count + 1, tcol}
+        end
+      end)
+
+    resolved_col =
+      if is_target? and target_x > end_x, do: max(0, len - 1), else: target_col
+
+    {chars |> Enum.reverse() |> IO.iodata_to_binary(), len, resolved_col}
+  end
+
+  defp match_from_patterns(text, target) do
+    Enum.find_value(@token_patterns, fn regex ->
+      case Regex.scan(regex, text, return: :index) do
+        [] ->
+          nil
+
+        matches ->
+          Enum.find_value(matches, fn
+            [_full, {byte_start, byte_len} | _] when byte_start >= 0 and byte_len > 0 ->
+              token_span_if_covers(text, byte_start, byte_len, target)
+
+            [{byte_start, byte_len} | _] ->
+              token_span_if_covers(text, byte_start, byte_len, target)
+
+            _ ->
+              nil
+          end)
+      end
+    end)
+  end
+
+  defp token_span_if_covers(text, byte_start, byte_len, target) do
+    start_col = byte_offset_to_col(text, byte_start)
+    match_len = text |> binary_part(byte_start, byte_len) |> String.length()
+    end_col = start_col + match_len - 1
+    if target >= start_col and target <= end_col, do: {start_col, end_col}, else: nil
+  end
+
+  defp match_kv_value(text, target) do
+    case Regex.scan(~r/[a-zA-Z0-9_.-]+=(?:"([^"]*)"|([^\s,;)\]}]+))/, text, return: :index) do
+      [] ->
+        nil
+
+      matches ->
+        Enum.find_value(matches, fn captures ->
+          case captures |> Enum.drop(1) |> Enum.find(fn {pos, len} -> pos >= 0 and len > 0 end) do
+            {byte_start, byte_len} ->
+              token_span_if_covers(text, byte_start, byte_len, target)
+
+            _ ->
+              nil
+          end
+        end)
+    end
+  end
+
+  defp match_word(text, target) do
+    graphemes = text |> String.graphemes() |> List.to_tuple()
+    len = tuple_size(graphemes)
+    ch = if target < len, do: elem(graphemes, target), else: " "
+
+    pred =
+      cond do
+        word_char?(ch) -> &word_char?/1
+        String.trim(ch) == "" -> fn c -> String.trim(c) == "" end
+        true -> fn c -> String.trim(c) != "" and not word_char?(c) end
+      end
+
+    {expand_left(graphemes, target, pred), expand_right(graphemes, target, len - 1, pred)}
+  end
+
+  defp word_char?(ch), do: Regex.match?(~r/^[\p{L}\p{N}_.-]$/u, ch)
+
+  defp expand_left(graphemes, idx, pred) do
+    if idx > 0 and pred.(elem(graphemes, idx - 1)),
+      do: expand_left(graphemes, idx - 1, pred),
+      else: idx
+  end
+
+  defp expand_right(graphemes, idx, max_idx, pred) do
+    if idx < max_idx and pred.(elem(graphemes, idx + 1)),
+      do: expand_right(graphemes, idx + 1, max_idx, pred),
+      else: idx
+  end
+
+  defp byte_offset_to_col(_text, 0), do: 0
+
+  defp byte_offset_to_col(text, byte_offset) do
+    text |> binary_part(0, byte_offset) |> String.length()
   end
 end

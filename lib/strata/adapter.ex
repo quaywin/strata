@@ -24,23 +24,26 @@ defmodule Strata.Adapter do
             ) :: {:ok, map()} | {:error, term()}
   @callback execute_query(conn :: conn(), sql :: String.t(), params :: list()) ::
               {:ok, %{columns: [String.t()], rows: [list()]}} | {:error, term()}
+  @callback execute_transaction(conn :: conn(), statements :: [{String.t(), [term()]}]) ::
+              {:ok, non_neg_integer()} | {:error, term()}
   @callback list_schemas(conn :: conn()) :: [String.t()]
   @callback list_tables(conn :: conn(), schema :: String.t()) :: [String.t()]
   @callback close(conn :: conn()) :: :ok
 
-  @optional_callbacks [test_connection: 3, probe_connection: 3]
+  @optional_callbacks [test_connection: 3, probe_connection: 3, execute_transaction: 2]
 
   @doc """
   Executes `fun` inside an isolated monitored process so driver-level `trap_exit`
   changes or crashes never leak into the caller and always return `{:error, reason}`.
+  Kills the isolated process and returns `{:error, :timeout}` after `timeout_ms`.
   """
-  @spec run_isolated((-> :ok | {:ok, term()} | {:error, term()})) ::
+  @spec run_isolated((-> :ok | {:ok, term()} | {:error, term()}), timeout()) ::
           :ok | {:ok, term()} | {:error, term()}
-  def run_isolated(fun) when is_function(fun, 0) do
+  def run_isolated(fun, timeout_ms \\ 15_000) when is_function(fun, 0) do
     parent = self()
     ref = make_ref()
 
-    {_pid, mon_ref} =
+    {pid, mon_ref} =
       spawn_monitor(fn ->
         result =
           try do
@@ -61,6 +64,11 @@ defmodule Strata.Adapter do
 
       {:DOWN, ^mon_ref, :process, _pid, reason} ->
         {:error, reason}
+    after
+      timeout_ms ->
+        Process.exit(pid, :kill)
+        Process.demonitor(mon_ref, [:flush])
+        {:error, :timeout}
     end
   end
 

@@ -42,10 +42,19 @@ defmodule Strata.UI.Renderer.Inspector do
 
     v_visible = Enum.map(v_visible_metas, & &1.line)
 
-    v_scroll_hint =
-      if data.max_value_scroll > 0,
-        do: " #{v_scroll + 1}/#{length(data.value_lines)}",
-        else: ""
+    v_titles =
+      if data.max_value_scroll > 0 do
+        [
+          %ExRatatui.Widgets.Block.Title{
+            content: " #{v_scroll + 1}/#{length(data.value_lines)} ",
+            position: :bottom,
+            alignment: :right,
+            style: %Style{fg: :yellow}
+          }
+        ]
+      else
+        []
+      end
 
     fk_hint =
       case data.fk_target do
@@ -56,7 +65,8 @@ defmodule Strata.UI.Renderer.Inspector do
     value_widget = %ExRatatui.Widgets.Paragraph{
       text: v_visible,
       block: %ExRatatui.Widgets.Block{
-        title: " 🔍 #{data.col_name} [#{data.fmt_badge}]#{v_scroll_hint}#{fk_hint} [p/esc] ",
+        title: " 🔍 #{data.col_name} [#{data.fmt_badge}]#{fk_hint} [p/esc] ",
+        titles: v_titles,
         borders: [:all],
         border_type: :rounded,
         border_style: %Style{fg: :cyan}
@@ -94,15 +104,25 @@ defmodule Strata.UI.Renderer.Inspector do
     s_visible = data.summary_lines |> Enum.drop(s_scroll) |> Enum.take(data.sum_viewport_h)
     s_rect = Layout.to_rect(s_area)
 
-    s_scroll_hint =
-      if data.max_summary_scroll > 0,
-        do: " [#{s_scroll + 1}/#{length(data.summary_lines)}]",
-        else: ""
+    s_titles =
+      if data.max_summary_scroll > 0 do
+        [
+          %ExRatatui.Widgets.Block.Title{
+            content: " #{s_scroll + 1}/#{length(data.summary_lines)} ",
+            position: :bottom,
+            alignment: :right,
+            style: %Style{fg: :yellow}
+          }
+        ]
+      else
+        []
+      end
 
     sum_widget = %ExRatatui.Widgets.Paragraph{
       text: s_visible,
       block: %ExRatatui.Widgets.Block{
-        title: " 📋 Row #{data.row_idx + 1}/#{data.total_rows} Summary#{s_scroll_hint} ",
+        title: " 📋 Row #{data.row_idx + 1}/#{data.total_rows} Summary ",
+        titles: s_titles,
         borders: [:all],
         border_type: :rounded,
         border_style: %Style{fg: :cyan}

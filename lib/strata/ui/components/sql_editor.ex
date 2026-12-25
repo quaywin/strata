@@ -25,6 +25,7 @@ defmodule Strata.UI.Components.SQLEditor do
   defdelegate gutter_digits(line_count), to: Document
   defdelegate editor_metrics(content, editor_area), to: Document
   defdelegate visual_layout(content, cursor \\ {0, 0}, code_width \\ nil), to: Document
+  defdelegate scroll_bounds(active_tab, editor_area), to: Document
   defdelegate effective_scroll_top(active_tab, editor_area), to: Document
   defdelegate max_scroll_offset(active_tab, editor_area), to: Document
 
@@ -36,8 +37,7 @@ defmodule Strata.UI.Components.SQLEditor do
     active_tab = Enum.find(Map.get(app, :tabs, []), &(&1.id == Map.get(app, :active_tab_id)))
 
     if active_tab do
-      current = effective_scroll_top(active_tab, editor_area)
-      max_top = max_scroll_offset(active_tab, editor_area)
+      {current, max_top} = scroll_bounds(active_tab, editor_area)
       next_offset = max(0, min(max_top, current + delta))
       update_active_tab(app, Map.put(active_tab, :scroll_offset, next_offset))
     else

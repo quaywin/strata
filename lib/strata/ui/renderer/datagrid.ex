@@ -79,8 +79,23 @@ defmodule Strata.UI.Renderer.DataGrid do
          do: local_col_idx,
          else: nil
 
+    has_h_scrollbar? = length(grid.columns) > visible_col_count
     scroll_indicator = col_scroll_indicator(col_offset, visible_col_count, length(grid.columns))
     title_with_indicator = title <> scroll_indicator
+
+    bottom_titles =
+      if not has_h_scrollbar? and total_loaded_rows > viewport_h do
+        [
+          %ExRatatui.Widgets.Block.Title{
+            content: " #{scroll_top + 1}-#{min(total_loaded_rows, scroll_top + viewport_h)}/#{total_loaded_rows} ",
+            position: :bottom,
+            alignment: :right,
+            style: %Style{fg: :dark_gray}
+          }
+        ]
+      else
+        []
+      end
 
     highlight_st =
       if grid.mode == :selecting, do: %Style{fg: :black, bg: :yellow}, else: %Style{}
@@ -103,6 +118,7 @@ defmodule Strata.UI.Renderer.DataGrid do
       cell_highlight_style: cell_highlight_st,
       block: %ExRatatui.Widgets.Block{
         title: " #{title_with_indicator} ",
+        titles: bottom_titles,
         borders: [:all],
         border_type: :rounded,
         border_style: %Style{fg: fg}

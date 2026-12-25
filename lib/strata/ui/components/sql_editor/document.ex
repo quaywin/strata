@@ -440,7 +440,7 @@ defmodule Strata.UI.Components.SQLEditor.Document do
           viewport_h: pos_integer()
         }
   def editor_metrics(content, editor_area) do
-    line_count = content |> to_string() |> String.split("\n") |> length()
+    line_count = count_lines(content)
     digits = gutter_digits(line_count)
     gutter_width = digits + 3
     body_height = max(1, Map.get(editor_area, :height, 10))
@@ -455,6 +455,12 @@ defmodule Strata.UI.Components.SQLEditor.Document do
       viewport_h: viewport_h
     }
   end
+
+  defp count_lines(content) when is_binary(content) do
+    length(:binary.matches(content, "\n")) + 1
+  end
+
+  defp count_lines(content), do: content |> to_string() |> count_lines()
 
   @doc """
   Wraps logical lines of `content` to `code_width` without mutating `content` with
@@ -598,42 +604,53 @@ defmodule Strata.UI.Components.SQLEditor.Document do
   end
 
   @doc """
+  Computes `{scroll_top, max_top}` for an active `:query` tab inside `editor_area`
+  in a single cached pass, preserving manual mouse scroll (`tab.scroll_offset`)
+  while falling back to cursor auto-follow when `scroll_offset` is unset.
+  """
+  @spec scroll_bounds(map() | nil, map()) :: {non_neg_integer(), non_neg_integer()}
+  def scroll_bounds(nil, _editor_area), do: {0, 0}
+
+  def scroll_bounds(active_tab, editor_area) do
+    content = Map.get(active_tab, :content, "") || ""
+    cursor = Map.get(active_tab, :cursor, {0, 0}) || {0, 0}
+    w = Map.get(editor_area, :width, 80)
+    h = Map.get(editor_area, :height, 10)
+
+    {max_top, v_row, vh} =
+      Strata.UI.Cache.fetch_latest(:sql_scroll_bounds_cache, {content, cursor, w, h}, fn ->
+        %{code_width: cw, viewport_h: vp_h} = editor_metrics(content, editor_area)
+        v_layout = visual_layout(content, cursor, cw)
+        total_v = length(v_layout.visual_lines)
+        {cur_v_row, _} = v_layout.cursor_v_pos
+        {max(0, total_v - vp_h), cur_v_row, vp_h}
+      end)
+
+    scroll_top =
+      case Map.get(active_tab, :scroll_offset) do
+        offset when is_integer(offset) and offset >= 0 ->
+          min(offset, max_top)
+
+        _ ->
+          min(max(0, v_row - vh + 1), max_top)
+      end
+
+    {scroll_top, max_top}
+  end
+
+  @doc """
   Computes effective `scroll_top` for an active `:query` tab inside `editor_area`,
   preserving manual mouse scroll (`tab.scroll_offset`) while falling back to cursor
   auto-follow when `scroll_offset` is unset.
   """
   @spec effective_scroll_top(map() | nil, map()) :: non_neg_integer()
-  def effective_scroll_top(nil, _editor_area), do: 0
-
-  def effective_scroll_top(active_tab, editor_area) do
-    content = Map.get(active_tab, :content, "") || ""
-    cursor = Map.get(active_tab, :cursor, {0, 0}) || {0, 0}
-    %{code_width: cw, viewport_h: vh} = editor_metrics(content, editor_area)
-    v_layout = visual_layout(content, cursor, cw)
-    total_v = length(v_layout.visual_lines)
-    max_top = max(0, total_v - vh)
-    {v_row, _} = v_layout.cursor_v_pos
-
-    case Map.get(active_tab, :scroll_offset) do
-      offset when is_integer(offset) and offset >= 0 ->
-        min(offset, max_top)
-
-      _ ->
-        min(max(0, v_row - vh + 1), max_top)
-    end
-  end
+  def effective_scroll_top(active_tab, editor_area),
+    do: active_tab |> scroll_bounds(editor_area) |> elem(0)
 
   @doc """
   Returns the maximum vertical scroll offset for `active_tab` inside `editor_area`.
   """
   @spec max_scroll_offset(map() | nil, map()) :: non_neg_integer()
-  def max_scroll_offset(nil, _editor_area), do: 0
-
-  def max_scroll_offset(active_tab, editor_area) do
-    content = Map.get(active_tab, :content, "") || ""
-    cursor = Map.get(active_tab, :cursor, {0, 0}) || {0, 0}
-    %{code_width: cw, viewport_h: vh} = editor_metrics(content, editor_area)
-    total_v = length(visual_layout(content, cursor, cw).visual_lines)
-    max(0, total_v - vh)
-  end
+  def max_scroll_offset(active_tab, editor_area),
+    do: active_tab |> scroll_bounds(editor_area) |> elem(1)
 end

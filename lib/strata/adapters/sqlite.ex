@@ -17,8 +17,12 @@ defmodule Strata.Adapter.SQLite do
     db_path = profile.database || ":memory:"
 
     case Exqlite.Sqlite3.open(db_path) do
-      {:ok, conn} -> {:ok, conn}
-      {:error, reason} -> {:error, reason}
+      {:ok, conn} ->
+        _ = Exqlite.Sqlite3.set_busy_timeout(conn, 5_000)
+        {:ok, conn}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

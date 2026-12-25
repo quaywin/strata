@@ -608,6 +608,41 @@ defmodule Strata.DataStore do
   end
 
   @doc """
+  Records a pooled backend PID for `profile_id` atomically (capped at the 16 most recent PIDs)
+  and updates the single latest `backend_pid` entry for backward compatibility.
+  """
+  @spec add_backend_pid(String.t(), integer()) :: :ok
+  def add_backend_pid(profile_id, backend_pid)
+      when is_binary(profile_id) and is_integer(backend_pid) do
+    if Process.whereis(__MODULE__) != nil do
+      try do
+        GenServer.call(__MODULE__, {:add_backend_pid, profile_id, backend_pid})
+      catch
+        :exit, _ -> do_add_backend_pid(profile_id, backend_pid)
+      end
+    else
+      do_add_backend_pid(profile_id, backend_pid)
+    end
+  end
+
+  defp do_add_backend_pid(profile_id, backend_pid) do
+    if :ets.info(@table_name) != :undefined do
+      put_backend_pid(profile_id, backend_pid)
+
+      existing =
+        case :ets.lookup(@table_name, {:backend_pids, profile_id}) do
+          [{_, list}] when is_list(list) -> list
+          _ -> []
+        end
+
+      updated = [backend_pid | List.delete(existing, backend_pid)] |> Enum.take(16)
+      :ets.insert(@table_name, {{:backend_pids, profile_id}, updated})
+    end
+
+    :ok
+  end
+
+  @doc """
   Reads the backend session/connection PID registered by the `:query` worker for `profile_id`.
   """
   @spec get_backend_pid(String.t()) :: integer() | nil
@@ -623,12 +658,46 @@ defmodule Strata.DataStore do
   end
 
   @doc """
-  Removes the registered backend PID for `profile_id`.
+  Returns all recorded backend PIDs for `profile_id` (supporting pooled connections).
+  """
+  @spec get_backend_pids(String.t()) :: [integer()]
+  def get_backend_pids(profile_id) when is_binary(profile_id) do
+    if :ets.info(@table_name) != :undefined do
+      pooled =
+        case :ets.lookup(@table_name, {:backend_pids, profile_id}) do
+          [{_, list}] when is_list(list) -> Enum.filter(list, &is_integer/1)
+          _ -> []
+        end
+
+      case get_backend_pid(profile_id) do
+        pid when is_integer(pid) -> Enum.uniq([pid | pooled])
+        _ -> pooled
+      end
+    else
+      []
+    end
+  end
+
+  @doc """
+  Removes the registered backend PID(s) for `profile_id`.
   """
   @spec delete_backend_pid(String.t()) :: :ok
   def delete_backend_pid(profile_id) when is_binary(profile_id) do
+    if Process.whereis(__MODULE__) != nil do
+      try do
+        GenServer.call(__MODULE__, {:delete_backend_pid, profile_id})
+      catch
+        :exit, _ -> do_delete_backend_pid(profile_id)
+      end
+    else
+      do_delete_backend_pid(profile_id)
+    end
+  end
+
+  defp do_delete_backend_pid(profile_id) do
     if :ets.info(@table_name) != :undefined do
       :ets.delete(@table_name, {:backend_pid, profile_id})
+      :ets.delete(@table_name, {:backend_pids, profile_id})
     end
 
     :ok
@@ -721,5 +790,14 @@ defmodule Strata.DataStore do
       end)
 
     {:ok, %{tables: tables}}
+  end
+
+  @impl true
+  def handle_call({:add_backend_pid, profile_id, backend_pid}, _from, state) do
+    {:reply, do_add_backend_pid(profile_id, backend_pid), state}
+  end
+
+  def handle_call({:delete_backend_pid, profile_id}, _from, state) do
+    {:reply, do_delete_backend_pid(profile_id), state}
   end
 end

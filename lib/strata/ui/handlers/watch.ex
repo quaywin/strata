@@ -287,16 +287,10 @@ defmodule Strata.UI.Handlers.Watch do
       channel = sanitize_pg_channel("strata_watch_" <> table_name)
       resolved = EnvResolver.resolve_profile(raw_profile)
 
-      {host, port} =
-        case DataStore.get_tunnel_endpoint(resolved.id) do
-          {:ok, h, p} -> {h, p}
-          :miss -> {resolved.host || "localhost", resolved.port || 5432}
-        end
-
-      pg_opts = Strata.Adapter.Postgres.pg_opts(resolved, host, port)
-
       spawn(fn ->
-        run_pg_notification_loop(pg_opts, channel, tab_id, app_pid)
+        Process.flag(:trap_exit, true)
+        app_ref = Process.monitor(app_pid)
+        run_pg_notification_loop(resolved, channel, tab_id, app_pid, app_ref, 1_000)
       end)
     else
       nil
@@ -305,18 +299,76 @@ defmodule Strata.UI.Handlers.Watch do
 
   defp maybe_start_pg_listener(_profile, _tab_id, _table_name, _opts), do: nil
 
-  defp run_pg_notification_loop(pg_opts, channel, tab_id, app_pid) do
+  @doc false
+  @spec next_backoff_ms(pos_integer()) :: pos_integer()
+  def next_backoff_ms(1_000), do: 2_000
+  def next_backoff_ms(2_000), do: 5_000
+  def next_backoff_ms(_), do: 10_000
+
+  defp run_pg_notification_loop(resolved, channel, tab_id, app_pid, app_ref, backoff_ms) do
+    {host, port} =
+      case DataStore.get_tunnel_endpoint(resolved.id) do
+        {:ok, h, p} -> {h, p}
+        :miss -> {resolved.host || "localhost", resolved.port || 5432}
+      end
+
+    pg_opts = Strata.Adapter.Postgres.pg_opts(resolved, host, port)
     _ = Application.ensure_all_started(:postgrex)
 
-    with {:ok, pid} <- Postgrex.Notifications.start_link(pg_opts),
-         {:ok, ref} <- Postgrex.Notifications.listen(pid, channel) do
-      app_ref = Process.monitor(app_pid)
-      pg_listen_loop(pid, ref, app_ref, tab_id, app_pid)
-    else
-      _ -> :ok
+    connect_res =
+      try do
+        with {:ok, pid} <- Postgrex.Notifications.start_link(pg_opts),
+             {:ok, ref} <- Postgrex.Notifications.listen(pid, channel) do
+          {:ok, pid, ref}
+        else
+          {:error, reason} -> {:error, reason}
+          other -> {:error, other}
+        end
+      catch
+        kind, reason -> {:error, {kind, reason}}
+      end
+
+    case connect_res do
+      {:ok, pid, ref} ->
+        case pg_listen_loop(pid, ref, app_ref, tab_id, app_pid) do
+          :stop ->
+            :ok
+
+          :reconnect ->
+            case wait_pg_backoff(app_ref, app_pid, 1_000) do
+              :stop ->
+                :ok
+
+              :retry ->
+                run_pg_notification_loop(resolved, channel, tab_id, app_pid, app_ref, 2_000)
+            end
+        end
+
+      {:error, _reason} ->
+        case wait_pg_backoff(app_ref, app_pid, backoff_ms) do
+          :stop ->
+            :ok
+
+          :retry ->
+            run_pg_notification_loop(
+              resolved,
+              channel,
+              tab_id,
+              app_pid,
+              app_ref,
+              next_backoff_ms(backoff_ms)
+            )
+        end
     end
-  catch
-    _, _ -> :ok
+  end
+
+  defp wait_pg_backoff(app_ref, app_pid, delay_ms) do
+    receive do
+      {:DOWN, ^app_ref, :process, ^app_pid, _reason} -> :stop
+      :stop -> :stop
+    after
+      delay_ms -> :retry
+    end
   end
 
   defp pg_listen_loop(notif_pid, ref, app_ref, tab_id, app_pid) do
@@ -325,11 +377,16 @@ defmodule Strata.UI.Handlers.Watch do
         send(app_pid, {:watch_notify, tab_id, payload})
         pg_listen_loop(notif_pid, ref, app_ref, tab_id, app_pid)
 
+      {:EXIT, ^notif_pid, _reason} ->
+        :reconnect
+
       {:DOWN, ^app_ref, :process, ^app_pid, _reason} ->
         stop_pg_notif(notif_pid)
+        :stop
 
       :stop ->
         stop_pg_notif(notif_pid)
+        :stop
     end
   end
 

@@ -228,7 +228,7 @@ defmodule Strata.ConnectionWorker do
           try do
             adapter.test_connection(profile, host, port)
           after
-            cleanup_tunnel(tunnel_pid)
+            SSHTunnel.stop(tunnel_pid)
           end
 
         {:error, reason} ->
@@ -270,7 +270,7 @@ defmodule Strata.ConnectionWorker do
                 {:error, reason} -> {:error, reason}
               end
             after
-              cleanup_tunnel(tunnel_pid)
+              SSHTunnel.stop(tunnel_pid)
             end
 
           {:error, reason} ->
@@ -331,7 +331,7 @@ defmodule Strata.ConnectionWorker do
             case driver do
               :postgres -> "PostgreSQL #{ver}"
               :sqlite -> "SQLite #{ver}"
-              :mysql -> format_mysql_diag_version(to_string(ver))
+              :mysql -> Strata.Adapter.MySQL.format_mysql_version(to_string(ver))
               _ -> to_string(ver)
             end
 
@@ -346,16 +346,6 @@ defmodule Strata.ConnectionWorker do
       end
     else
       {:ok, %{status: :idle, latency_ms: nil, server_version: nil}}
-    end
-  end
-
-  defp format_mysql_diag_version(v) do
-    trimmed = String.trim(v)
-
-    cond do
-      trimmed == "" -> nil
-      String.contains?(String.downcase(trimmed), ["mariadb", "mysql"]) -> trimmed
-      true -> "MySQL #{trimmed}"
     end
   end
 
@@ -394,7 +384,6 @@ defmodule Strata.ConnectionWorker do
         {:ok,
          Map.merge(state, %{
            status: :connected,
-           conn_gen: 0,
            in_flight: %{},
            sqlite_busy?: false,
            sqlite_queue: :queue.new()
@@ -446,7 +435,6 @@ defmodule Strata.ConnectionWorker do
     driver = state.driver
     adapter = Map.get(state, :adapter) || Strata.Adapter.for_driver(driver)
     conn = state.conn
-    conn_gen = Map.get(state, :conn_gen, 0)
 
     {_pid, mon_ref} =
       spawn_monitor(fn ->
@@ -465,7 +453,7 @@ defmodule Strata.ConnectionWorker do
         send(worker, {:db_task_done, tag, res})
       end)
 
-    entry = {from, mon_ref, op, conn_gen, retried?}
+    entry = {from, mon_ref, op, retried?}
     in_flight = Map.put(Map.get(state, :in_flight, %{}), tag, entry)
     sqlite_busy? = if driver == :sqlite, do: true, else: Map.get(state, :sqlite_busy?, false)
     %{state | in_flight: in_flight, sqlite_busy?: sqlite_busy?}
@@ -504,10 +492,10 @@ defmodule Strata.ConnectionWorker do
       {nil, _in_flight} ->
         {:noreply, state}
 
-      {{from, mon_ref, op, task_conn_gen, retried?}, rest_in_flight} ->
+      {{from, mon_ref, op, retried?}, rest_in_flight} ->
         Process.demonitor(mon_ref, [:flush])
         state = %{state | in_flight: rest_in_flight}
-        handle_db_task_result(state, from, op, task_conn_gen, retried?, res)
+        handle_db_task_result(state, from, op, retried?, res)
     end
   end
 
@@ -522,10 +510,6 @@ defmodule Strata.ConnectionWorker do
     {:noreply, %{state | conn: nil, status: :disconnected}}
   end
 
-  def handle_info({:EXIT, pid, _reason}, %{tunnel_pid: pid} = state) when is_pid(pid) do
-    {:noreply, handle_tunnel_down(state, pid)}
-  end
-
   def handle_info(
         {:DOWN, mon, :process, pid, _reason},
         %{tunnel_mon_ref: mon, tunnel_pid: pid} = state
@@ -537,8 +521,8 @@ defmodule Strata.ConnectionWorker do
   def handle_info({:DOWN, mon, :process, _pid, reason}, state) do
     in_flight = Map.get(state, :in_flight, %{})
 
-    case Enum.find(in_flight, fn {_tag, {_from, mref, _op, _gen, _r}} -> mref == mon end) do
-      {tag, {from, _mref, _op, _gen, _r}} ->
+    case Enum.find(in_flight, fn {_tag, {_from, mref, _op, _r}} -> mref == mon end) do
+      {tag, {from, _mref, _op, _r}} ->
         GenServer.reply(from, {:error, reason})
         next_state = %{state | in_flight: Map.delete(in_flight, tag)}
         {:noreply, advance_sqlite_queue(next_state)}
@@ -554,7 +538,6 @@ defmodule Strata.ConnectionWorker do
          state,
          from,
          {:query, sql, _params} = op,
-         _task_gen,
          false,
          {:error, reason}
        ) do
@@ -587,7 +570,7 @@ defmodule Strata.ConnectionWorker do
     end
   end
 
-  defp handle_db_task_result(state, from, _op, _task_gen, _retried?, res) do
+  defp handle_db_task_result(state, from, _op, _retried?, res) do
     next_state =
       case res do
         {:error, reason} ->
@@ -645,7 +628,7 @@ defmodule Strata.ConnectionWorker do
 
     state
     |> Map.get(:in_flight, %{})
-    |> Enum.each(fn {_tag, {from, mon_ref, _op, _gen, _r}} ->
+    |> Enum.each(fn {_tag, {from, mon_ref, _op, _r}} ->
       Process.demonitor(mon_ref, [:flush])
       GenServer.reply(from, {:error, :disconnected})
     end)
@@ -752,7 +735,7 @@ defmodule Strata.ConnectionWorker do
 
     if state.tunnel_pid && not Map.get(state, :tunnel_shared?, false) do
       Strata.DataStore.delete_tunnel_endpoint(state.profile.id)
-      cleanup_tunnel(state.tunnel_pid)
+      SSHTunnel.stop(state.tunnel_pid)
     end
 
     broadcast_status(channel, state.profile.id, :connecting)
@@ -760,12 +743,11 @@ defmodule Strata.ConnectionWorker do
     case connect_db(state.profile, channel) do
       {:ok, new_state} ->
         broadcast_status(channel, state.profile.id, :connected)
-        next_gen = Map.get(state, :conn_gen, 0) + 1
 
         {:ok,
          state
          |> Map.merge(new_state)
-         |> Map.merge(%{status: :connected, conn_gen: next_gen})}
+         |> Map.put(:status, :connected)}
 
       {:error, reason} ->
         if channel == :query, do: Strata.DataStore.delete_backend_pid(state.profile.id)
@@ -813,10 +795,6 @@ defmodule Strata.ConnectionWorker do
           {:ok, conn} ->
             tunnel_mon_ref = if is_pid(tunnel_pid), do: Process.monitor(tunnel_pid), else: nil
 
-            if channel == :query and not supports_after_connect?(adapter, driver) do
-              Strata.DataStore.put_backend_pid(profile.id, fetch_backend_pid(driver, conn))
-            end
-
             {:ok,
              %{
                channel: channel,
@@ -830,47 +808,42 @@ defmodule Strata.ConnectionWorker do
              }}
 
           {:error, reason} ->
-            unless shared_tunnel?, do: cleanup_tunnel(tunnel_pid)
+            unless shared_tunnel?, do: SSHTunnel.stop(tunnel_pid)
             {:error, reason}
         end
       rescue
         e ->
-          unless shared_tunnel?, do: cleanup_tunnel(tunnel_pid)
+          unless shared_tunnel?, do: SSHTunnel.stop(tunnel_pid)
           {:error, Exception.message(e)}
       end
     end
   end
 
-  defp supports_after_connect?(adapter, driver) do
-    driver in [:postgres, :mysql] and Code.ensure_loaded?(adapter) and
-      function_exported?(adapter, :connect, 4)
+  defp connect_via_adapter(adapter, profile, host, port, driver, :query)
+       when driver in [:postgres, :mysql] do
+    adapter.connect(profile, host, port, after_connect: backend_pid_hook(driver, profile.id))
   end
 
-  defp connect_via_adapter(adapter, profile, host, port, driver, :query) do
-    if supports_after_connect?(adapter, driver) do
-      adapter.connect(profile, host, port, after_connect: backend_pid_hook(driver, profile.id))
-    else
-      adapter.connect(profile, host, port)
-    end
-  end
-
-  defp connect_via_adapter(adapter, profile, host, port, driver, :control) do
-    if supports_after_connect?(adapter, driver) do
-      adapter.connect(profile, host, port, pool_size: 1)
-    else
-      adapter.connect(profile, host, port)
-    end
+  defp connect_via_adapter(adapter, profile, host, port, driver, :control)
+       when driver in [:postgres, :mysql] do
+    adapter.connect(profile, host, port, pool_size: 1)
   end
 
   defp connect_via_adapter(adapter, profile, host, port, _driver, _channel) do
     adapter.connect(profile, host, port)
   end
 
-  defp backend_pid_hook(:postgres, profile_id) do
+  defp backend_pid_hook(driver, profile_id) when driver in [:postgres, :mysql] do
+    {mod, sql} =
+      case driver do
+        :postgres -> {Postgrex, "SELECT pg_backend_pid()"}
+        :mysql -> {MyXQL, "SELECT CONNECTION_ID()"}
+      end
+
     fn conn ->
       try do
-        case Postgrex.query(conn, "SELECT pg_backend_pid()", []) do
-          {:ok, %Postgrex.Result{rows: [[pid | _] | _]}} when is_integer(pid) ->
+        case mod.query(conn, sql, []) do
+          {:ok, %{rows: [[pid | _] | _]}} when is_integer(pid) ->
             Strata.DataStore.add_backend_pid(profile_id, pid)
 
           _ ->
@@ -885,46 +858,6 @@ defmodule Strata.ConnectionWorker do
       :ok
     end
   end
-
-  defp backend_pid_hook(:mysql, profile_id) do
-    fn conn ->
-      try do
-        case MyXQL.query(conn, "SELECT CONNECTION_ID()", []) do
-          {:ok, %MyXQL.Result{rows: [[pid | _] | _]}} when is_integer(pid) ->
-            Strata.DataStore.add_backend_pid(profile_id, pid)
-
-          _ ->
-            :ok
-        end
-      rescue
-        _ -> :ok
-      catch
-        _, _ -> :ok
-      end
-
-      :ok
-    end
-  end
-
-  defp fetch_backend_pid(:postgres, conn) do
-    case run_query(:postgres, conn, "SELECT pg_backend_pid()", []) do
-      {:ok, %{rows: [[pid | _] | _]}} when is_integer(pid) -> pid
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
-
-  defp fetch_backend_pid(:mysql, conn) do
-    case run_query(:mysql, conn, "SELECT CONNECTION_ID()", []) do
-      {:ok, %{rows: [[pid | _] | _]}} when is_integer(pid) -> pid
-      _ -> nil
-    end
-  rescue
-    _ -> nil
-  end
-
-  defp fetch_backend_pid(_driver, _conn), do: nil
 
   defp setup_network(profile, driver, shared_tunnel? \\ false)
 
@@ -1003,9 +936,6 @@ defmodule Strata.ConnectionWorker do
   end
 
   defp blank_to_nil(val), do: val
-
-  defp cleanup_tunnel(nil), do: :ok
-  defp cleanup_tunnel(pid) when is_pid(pid), do: SSHTunnel.stop(pid)
 
   defp run_query(driver, conn, sql, params) do
     adapter = Strata.Adapter.for_driver(driver)

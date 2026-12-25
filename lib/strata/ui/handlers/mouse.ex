@@ -364,20 +364,7 @@ defmodule Strata.UI.Handlers.Mouse do
 
     status =
       if text != "" do
-        case Strata.Clipboard.copy(text) do
-          :ok ->
-            preview =
-              text
-              |> String.replace(~r/\s+/, " ")
-              |> then(fn s ->
-                if String.length(s) > 34, do: String.slice(s, 0, 31) <> "...", else: s
-              end)
-
-            "📋 Copied selection: #{preview}"
-
-          {:error, _} ->
-            "📋 Copy selection failed (no clipboard tool)"
-        end
+        copy_with_status(text, "selection")
       else
         state.status_message
       end
@@ -404,22 +391,7 @@ defmodule Strata.UI.Handlers.Mouse do
 
       if text != "" do
         label = if click_count == 2, do: "word", else: "line"
-
-        status =
-          case Strata.Clipboard.copy(text) do
-            :ok ->
-              preview =
-                text
-                |> String.replace(~r/\s+/, " ")
-                |> then(fn s ->
-                  if String.length(s) > 34, do: String.slice(s, 0, 31) <> "...", else: s
-                end)
-
-              "📋 Copied #{label}: #{preview}"
-
-            {:error, _} ->
-              "📋 Copy #{label} failed (no clipboard tool)"
-          end
+        status = copy_with_status(text, label)
 
         # Stamp after synchronous screen capture/clipboard copy so slow cold captures
         # do not eat into the triple-click window.
@@ -435,6 +407,23 @@ defmodule Strata.UI.Handlers.Mouse do
 
   def handle_drag_finish(state, _x, _y) do
     %{state | selection: %SelectionState{}}
+  end
+
+  defp copy_with_status(text, label) do
+    case Strata.Clipboard.copy(text) do
+      :ok ->
+        preview =
+          text
+          |> String.replace(~r/\s+/, " ")
+          |> then(fn s ->
+            if String.length(s) > 34, do: String.slice(s, 0, 31) <> "...", else: s
+          end)
+
+        "📋 Copied #{label}: #{preview}"
+
+      {:error, _} ->
+        "📋 Copy #{label} failed (no clipboard tool)"
+    end
   end
 
   defp allow_multi_click_copy?(%{modals: [_ | _]}, _x, _y), do: false

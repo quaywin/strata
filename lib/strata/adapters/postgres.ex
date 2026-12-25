@@ -82,31 +82,12 @@ defmodule Strata.Adapter.Postgres do
     |> Keyword.put_new(:pool_size, 2)
     |> Keyword.put_new(:connect_timeout, 5_000)
     |> Keyword.put_new(:idle_interval, 15_000)
-    |> Keyword.update(:socket_options, [keepalive: true], &merge_keepalive/1)
+    |> Keyword.update(:socket_options, [keepalive: true], &Strata.Adapter.merge_keepalive/1)
   end
-
-  defp merge_keepalive(sock_opts) when is_list(sock_opts) do
-    if Keyword.keyword?(sock_opts) do
-      Keyword.put_new(sock_opts, :keepalive, true)
-    else
-      if :keepalive in sock_opts, do: sock_opts, else: [{:keepalive, true} | sock_opts]
-    end
-  end
-
-  defp merge_keepalive(other), do: other
 
   @impl true
-  def execute_transaction(conn, []) when is_pid(conn), do: {:ok, 0}
-
   def execute_transaction(conn, statements) when is_pid(conn) and is_list(statements) do
-    Postgrex.transaction(conn, fn tx_conn ->
-      Enum.reduce(statements, 0, fn {sql, params}, count ->
-        case Postgrex.query(tx_conn, sql, params) do
-          {:ok, _res} -> count + 1
-          {:error, reason} -> DBConnection.rollback(tx_conn, reason)
-        end
-      end)
-    end)
+    Strata.Adapter.run_db_transaction(Postgrex, conn, statements)
   end
 
   @impl true

@@ -8,7 +8,7 @@ defmodule Strata.UI.Selection do
   alias ExRatatui.Style
   alias ExRatatui.Text.{Line, Span}
   alias ExRatatui.Widgets.Paragraph
-  alias Strata.UI.Renderer
+  alias Strata.UI.{Renderer, StateHelpers}
 
   @token_patterns [
     # UUID
@@ -419,9 +419,7 @@ defmodule Strata.UI.Selection do
     }
   end
 
-  defp inside_rect?(x, y, %{x: rx, y: ry, width: rw, height: rh}) do
-    rw > 0 and rh > 0 and x >= rx and x < rx + rw and y >= ry and y < ry + rh
-  end
+  defp inside_rect?(x, y, rect), do: StateHelpers.inside_area?(x, y, rect)
 
   defp trim_empty_edge_lines(lines) do
     lines

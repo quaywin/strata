@@ -8,6 +8,7 @@ defmodule Strata.UI.Components.AIChatPanel do
   alias ExRatatui.Style
   alias ExRatatui.Text.{Line, Span}
   alias ExRatatui.Widgets.{Block, Paragraph, Scrollbar}
+  alias Strata.UI.Renderer.Layout
 
   @long_paste_min_lines 3
   @long_paste_min_chars 120
@@ -683,7 +684,5 @@ defmodule Strata.UI.Components.AIChatPanel do
     |> Enum.map(&Enum.join/1)
   end
 
-  defp to_rect(%{x: x, y: y, width: w, height: h}) do
-    %ExRatatui.Layout.Rect{x: x, y: y, width: w, height: h}
-  end
+  defp to_rect(rect), do: Layout.to_rect(rect)
 end

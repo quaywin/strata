@@ -89,37 +89,8 @@ defmodule Strata.UI.ScrollbarMath do
           | {:thumb, non_neg_integer(), pos_integer()}
           | {:track, non_neg_integer(), pos_integer()}
   def hit_vertical(x, y, %{x: rx, y: ry, width: rw, height: rh}, max_scroll, pos, opts \\ []) do
-    arrows? = Keyword.get(opts, :arrows?, true)
     on_col? = rw > 0 and x == rx + rw - 1
-    in_y? = rh > 0 and y >= ry and y < ry + rh
-
-    cond do
-      not (on_col? and in_y? and max_scroll > 0) ->
-        :none
-
-      arrows? and rh >= 3 and y == ry ->
-        {:arrow, -1}
-
-      arrows? and rh >= 3 and y == ry + rh - 1 ->
-        {:arrow, 1}
-
-      true ->
-        effective_arrows? = arrows? and rh >= 3
-
-        {track_y, track_len} =
-          if effective_arrows?, do: {ry + 1, rh - 2}, else: {ry, max(1, rh)}
-
-        thumb_opts = [arrows?: effective_arrows?]
-        rel = y - track_y
-        {thumb_start, thumb_len} = thumb(track_len, max_scroll, pos, thumb_opts)
-
-        if rel >= thumb_start and rel < thumb_start + thumb_len do
-          {:thumb, rel - thumb_start, track_len}
-        else
-          target_start = rel - div(thumb_len, 2)
-          {:track, pos_for_thumb(track_len, max_scroll, target_start, thumb_opts), track_len}
-        end
-    end
+    hit_axis(on_col?, y, ry, rh, max_scroll, pos, opts)
   end
 
   @doc """
@@ -140,28 +111,31 @@ defmodule Strata.UI.ScrollbarMath do
           | {:thumb, non_neg_integer(), pos_integer()}
           | {:track, non_neg_integer(), pos_integer()}
   def hit_horizontal(x, y, %{x: rx, y: ry, width: rw, height: rh}, max_scroll, pos, opts \\ []) do
-    arrows? = Keyword.get(opts, :arrows?, true)
     on_row? = rh > 0 and y == ry + rh - 1
-    in_x? = rw > 0 and x >= rx and x < rx + rw
+    hit_axis(on_row?, x, rx, rw, max_scroll, pos, opts)
+  end
+
+  defp hit_axis(on_edge?, coord, start, size, max_scroll, pos, opts) do
+    arrows? = Keyword.get(opts, :arrows?, true)
+    in_bounds? = size > 0 and coord >= start and coord < start + size
+    effective_arrows? = arrows? and size >= 3
 
     cond do
-      not (on_row? and in_x? and max_scroll > 0) ->
+      not (on_edge? and in_bounds? and max_scroll > 0) ->
         :none
 
-      arrows? and rw >= 3 and x == rx ->
+      effective_arrows? and coord == start ->
         {:arrow, -1}
 
-      arrows? and rw >= 3 and x == rx + rw - 1 ->
+      effective_arrows? and coord == start + size - 1 ->
         {:arrow, 1}
 
       true ->
-        effective_arrows? = arrows? and rw >= 3
-
-        {track_x, track_len} =
-          if effective_arrows?, do: {rx + 1, rw - 2}, else: {rx, max(1, rw)}
+        {track_origin, track_len} =
+          if effective_arrows?, do: {start + 1, size - 2}, else: {start, max(1, size)}
 
         thumb_opts = [arrows?: effective_arrows?]
-        rel = x - track_x
+        rel = coord - track_origin
         {thumb_start, thumb_len} = thumb(track_len, max_scroll, pos, thumb_opts)
 
         if rel >= thumb_start and rel < thumb_start + thumb_len do

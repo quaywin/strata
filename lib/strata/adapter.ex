@@ -131,6 +131,41 @@ defmodule Strata.Adapter do
   end
 
   @doc """
+  Ensures TCP `keepalive: true` is present in `:socket_options` without overriding
+  an explicit caller-provided `:keepalive` setting or other socket options.
+  """
+  @spec merge_keepalive(term()) :: term()
+  def merge_keepalive(sock_opts) when is_list(sock_opts) do
+    if Keyword.keyword?(sock_opts) do
+      Keyword.put_new(sock_opts, :keepalive, true)
+    else
+      if :keepalive in sock_opts, do: sock_opts, else: [{:keepalive, true} | sock_opts]
+    end
+  end
+
+  def merge_keepalive(other), do: other
+
+  @doc """
+  Executes `{sql, params}` statements inside a single `DBConnection` transaction
+  using `driver_mod.transaction/2` and rolling back on the first error.
+  """
+  @spec run_db_transaction(module(), pid(), [{String.t(), [term()]}]) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def run_db_transaction(_driver_mod, conn, []) when is_pid(conn), do: {:ok, 0}
+
+  def run_db_transaction(driver_mod, conn, statements)
+      when is_atom(driver_mod) and is_pid(conn) and is_list(statements) do
+    driver_mod.transaction(conn, fn tx_conn ->
+      Enum.reduce(statements, 0, fn {sql, params}, count ->
+        case driver_mod.query(tx_conn, sql, params) do
+          {:ok, _res} -> count + 1
+          {:error, reason} -> DBConnection.rollback(tx_conn, reason)
+        end
+      end)
+    end)
+  end
+
+  @doc """
   Safely quotes a SQL identifier (table or schema name) for the given driver.
   """
   @spec quote_identifier(atom() | String.t(), String.t()) :: String.t()

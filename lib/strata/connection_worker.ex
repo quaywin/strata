@@ -910,7 +910,12 @@ defmodule Strata.ConnectionWorker do
 
     tunnel_res =
       if shared_tunnel? do
-        ConnectionSupervisor.get_or_start_tunnel(profile.id, resolved_ssh, target_host, target_port)
+        ConnectionSupervisor.get_or_start_tunnel(
+          profile.id,
+          resolved_ssh,
+          target_host,
+          target_port
+        )
       else
         SSHTunnel.connect(resolved_ssh, target_host, target_port)
       end

@@ -294,7 +294,9 @@ defmodule Strata.ConnectionWorkerTest do
     assert defaults[:idle_interval] == 15_000
     assert defaults[:socket_options] == [keepalive: true]
 
-    control_opts = Strata.Adapter.Postgres.pg_opts(base_profile, "db.example.com", 5432, pool_size: 1)
+    control_opts =
+      Strata.Adapter.Postgres.pg_opts(base_profile, "db.example.com", 5432, pool_size: 1)
+
     assert control_opts[:pool_size] == 1
 
     custom = %{
@@ -315,7 +317,10 @@ defmodule Strata.ConnectionWorkerTest do
     assert opts[:socket_options][:keepalive] == true
 
     no_ka = %{base_profile | options: %{socket_options: [keepalive: false, nodelay: true]}}
-    assert Strata.Adapter.Postgres.pg_opts(no_ka, "db.example.com", 5432)[:socket_options][:keepalive] == false
+
+    assert Strata.Adapter.Postgres.pg_opts(no_ka, "db.example.com", 5432)[:socket_options][
+             :keepalive
+           ] == false
 
     my_profile = %{base_profile | driver: :mysql, options: %{socket_options: [nodelay: true]}}
     my_opts = Strata.Adapter.MySQL.mysql_opts(my_profile, "db.example.com", 3306)
@@ -327,7 +332,9 @@ defmodule Strata.ConnectionWorkerTest do
     pid_key = "pool_pids_#{System.unique_integer([:positive])}"
 
     1..16
-    |> Enum.map(fn i -> Task.async(fn -> Strata.DataStore.add_backend_pid(pid_key, 2000 + i) end) end)
+    |> Enum.map(fn i ->
+      Task.async(fn -> Strata.DataStore.add_backend_pid(pid_key, 2000 + i) end)
+    end)
     |> Task.await_many(5_000)
 
     assert length(Strata.DataStore.get_backend_pids(pid_key)) == 16
@@ -347,7 +354,10 @@ defmodule Strata.ConnectionWorkerTest do
 
   test "ConnectionWorker answers get_status/get_driver immediately while SQLite query waits on lock" do
     db_path =
-      Path.join(System.tmp_dir!(), "strata_nonblock_#{System.unique_integer([:positive])}.sqlite3")
+      Path.join(
+        System.tmp_dir!(),
+        "strata_nonblock_#{System.unique_integer([:positive])}.sqlite3"
+      )
 
     on_exit(fn ->
       File.rm(db_path)
@@ -366,7 +376,9 @@ defmodule Strata.ConnectionWorkerTest do
              ConnectionWorker.execute_query_for_profile(profile, "CREATE TABLE nb (id INTEGER)")
 
     assert {:ok, _} = ConnectionWorker.execute_query_for_profile(profile, "BEGIN EXCLUSIVE")
-    assert {:ok, ctrl_pid} = Strata.ConnectionSupervisor.get_or_start_worker(profile, channel: :control)
+
+    assert {:ok, ctrl_pid} =
+             Strata.ConnectionSupervisor.get_or_start_worker(profile, channel: :control)
 
     blocked_insert =
       Task.async(fn ->
@@ -455,7 +467,13 @@ defmodule Strata.ConnectionWorkerTest do
                "SELECT id, val FROM t ORDER BY id"
              )
 
-    fake_tunnel = spawn(fn -> receive do :stop -> :ok end end)
+    fake_tunnel =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
     Strata.DataStore.put_tunnel_endpoint(profile.id, "127.0.0.1", 55_555, fake_tunnel)
     Strata.DataStore.put_backend_pid(profile.id, 4242)
 

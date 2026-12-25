@@ -77,7 +77,12 @@ defmodule Strata.ConnectionSupervisor do
   """
   @spec get_or_start_tunnel(String.t(), Strata.SSHProfile.t(), String.t(), pos_integer()) ::
           {:ok, pos_integer(), pid()} | {:error, term()}
-  def get_or_start_tunnel(profile_id, %Strata.SSHProfile{} = ssh_profile, target_host, target_port)
+  def get_or_start_tunnel(
+        profile_id,
+        %Strata.SSHProfile{} = ssh_profile,
+        target_host,
+        target_port
+      )
       when is_binary(profile_id) do
     case lookup_worker(profile_id, :tunnel) do
       {:ok, pid} ->

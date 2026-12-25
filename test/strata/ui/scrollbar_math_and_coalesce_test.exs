@@ -115,7 +115,9 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
       assert Selection.smart_token_bounds("id=#{uuid} ok", 6) == {3, 3 + String.length(uuid) - 1}
 
       url = "https://example.com/a/b?x=1"
-      assert Selection.smart_token_bounds("GET #{url}, next", 10) == {4, 4 + String.length(url) - 1}
+
+      assert Selection.smart_token_bounds("GET #{url}, next", 10) ==
+               {4, 4 + String.length(url) - 1}
 
       assert Selection.smart_token_bounds("from 10.20.30.40:8080 ok", 7) == {5, 20}
       # Out-of-range IPv4 octets must not match IPv4+port pattern
@@ -245,7 +247,9 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
 
     test "Inspector scrollbar arrows are clickable" do
       long_json = Jason.encode!(Map.new(1..30, fn i -> {"key_#{i}", "value_#{i}"} end))
-      grid = DataGrid.new(["id", "meta"], [[1, long_json]], mode: :selecting, selected_cell: {0, 1})
+
+      grid =
+        DataGrid.new(["id", "meta"], [[1, long_json]], mode: :selecting, selected_cell: {0, 1})
 
       app =
         App.new(
@@ -280,7 +284,10 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
 
       # Modal open cancels active hold cleanly
       modal_hold = App.push_modal(ticked, Strata.UI.Components.ActionsModal.new(grid))
-      {:noreply, after_modal, opts_modal} = App.handle_info({:scrollbar_hold_tick, ref}, modal_hold)
+
+      {:noreply, after_modal, opts_modal} =
+        App.handle_info({:scrollbar_hold_tick, ref}, modal_hold)
+
       assert opts_modal[:render?] == false
       assert after_modal.scrollbar_hold == nil
 
@@ -446,7 +453,9 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
 
     test "Inspector moves scroll counters to bottom-right border and AIChatPanel caches history_data" do
       long_json = Jason.encode!(Map.new(1..30, fn i -> {"key_#{i}", "value_#{i}"} end))
-      grid = DataGrid.new(["id", "meta"], [[1, long_json]], mode: :selecting, selected_cell: {0, 1})
+
+      grid =
+        DataGrid.new(["id", "meta"], [[1, long_json]], mode: :selecting, selected_cell: {0, 1})
 
       app =
         App.new(
@@ -502,7 +511,12 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
 
     test "double-click copies smart token in Inspector while DataGrid double-click still opens Inspector" do
       uuid = "550e8400-e29b-41d4-a716-446655440000"
-      grid = DataGrid.new(["id", "payload"], [[1, "req=#{uuid} ok"]], mode: :selecting, selected_cell: {0, 1})
+
+      grid =
+        DataGrid.new(["id", "payload"], [[1, "req=#{uuid} ok"]],
+          mode: :selecting,
+          selected_cell: {0, 1}
+        )
 
       app =
         App.new(
@@ -518,7 +532,10 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
       # Double-click on DataGrid body opens Inspector (NOT hijacked by word copy)
       gx = g_area.x + 2
       gy = g_area.y + 2
-      {:noreply, g1, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: gx, y: gy}, app)
+
+      {:noreply, g1, _} =
+        App.handle_event(%Mouse{kind: "down", button: "left", x: gx, y: gy}, app)
+
       {:noreply, g2, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: gx, y: gy}, g1)
       {:noreply, g3, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: gx, y: gy}, g2)
       {:noreply, g4, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: gx, y: gy}, g3)
@@ -531,7 +548,9 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
       vx = v_area.x + 1 + 8
       vy = v_area.y + 1
 
-      {:noreply, i1, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: vx, y: vy}, insp_app)
+      {:noreply, i1, _} =
+        App.handle_event(%Mouse{kind: "down", button: "left", x: vx, y: vy}, insp_app)
+
       {:noreply, i2, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: vx, y: vy}, i1)
       {:noreply, i3, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: vx, y: vy}, i2)
       {:noreply, i4, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: vx, y: vy}, i3)
@@ -547,14 +566,22 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
 
       # Fourth rapid click cycles back to single click instead of copying line again
       t2_cleared = %{t2 | status_message: "Ready"}
-      {:noreply, c4_down, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: vx, y: vy}, t2_cleared)
-      {:noreply, c4_up, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: vx, y: vy}, c4_down)
+
+      {:noreply, c4_down, _} =
+        App.handle_event(%Mouse{kind: "down", button: "left", x: vx, y: vy}, t2_cleared)
+
+      {:noreply, c4_up, _} =
+        App.handle_event(%Mouse{kind: "up", button: "left", x: vx, y: vy}, c4_down)
+
       assert c4_up.status_message == "Ready"
       assert {_, 1, _} = c4_up.last_text_click
 
       # Double-click on modal or Editor [Run] button must not trigger multi-click word copy
       modal_app = App.push_modal(insp_app, Strata.UI.Components.ActionsModal.new(grid))
-      {:noreply, m1, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: 60, y: 10}, modal_app)
+
+      {:noreply, m1, _} =
+        App.handle_event(%Mouse{kind: "down", button: "left", x: 60, y: 10}, modal_app)
+
       {:noreply, m2, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: 60, y: 10}, m1)
       {:noreply, m3, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: 60, y: 10}, m2)
       {:noreply, m4, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: 60, y: 10}, m3)
@@ -565,7 +592,10 @@ defmodule Strata.UI.ScrollbarMathAndCoalesceTest do
       %{run_rect: run_rect} = Renderer.editor_bottom_buttons(q_app, q_layout.editor)
       rx = run_rect.x + 2
       ry = run_rect.y
-      {:noreply, r1, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: rx, y: ry}, q_app)
+
+      {:noreply, r1, _} =
+        App.handle_event(%Mouse{kind: "down", button: "left", x: rx, y: ry}, q_app)
+
       {:noreply, r2, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: rx, y: ry}, r1)
       {:noreply, r3, _} = App.handle_event(%Mouse{kind: "down", button: "left", x: rx, y: ry}, r2)
       {:noreply, r4, _} = App.handle_event(%Mouse{kind: "up", button: "left", x: rx, y: ry}, r3)

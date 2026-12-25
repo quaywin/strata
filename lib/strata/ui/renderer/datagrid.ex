@@ -87,7 +87,8 @@ defmodule Strata.UI.Renderer.DataGrid do
       if not has_h_scrollbar? and total_loaded_rows > viewport_h do
         [
           %ExRatatui.Widgets.Block.Title{
-            content: " #{scroll_top + 1}-#{min(total_loaded_rows, scroll_top + viewport_h)}/#{total_loaded_rows} ",
+            content:
+              " #{scroll_top + 1}-#{min(total_loaded_rows, scroll_top + viewport_h)}/#{total_loaded_rows} ",
             position: :bottom,
             alignment: :right,
             style: %Style{fg: :dark_gray}

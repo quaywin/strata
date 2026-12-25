@@ -41,7 +41,8 @@ defmodule Strata.UI.App do
           connection_statuses: map(),
           schema_request_ids: map(),
           last_grid_click: {{non_neg_integer(), non_neg_integer()}, integer()} | nil,
-          last_text_click: {{non_neg_integer(), non_neg_integer()}, pos_integer(), integer()} | nil,
+          last_text_click:
+            {{non_neg_integer(), non_neg_integer()}, pos_integer(), integer()} | nil,
           scrollbar_drag: map() | nil,
           scrollbar_hold: map() | nil,
           last_ui_render_ms: integer() | nil,
@@ -693,7 +694,9 @@ defmodule Strata.UI.App do
   def handle_info(:flush_ui_frame, state) do
     if state.pending_ui_render? do
       now = System.monotonic_time(:millisecond)
-      {:noreply, %{state | ui_flush_timer: nil, pending_ui_render?: false, last_ui_render_ms: now}}
+
+      {:noreply,
+       %{state | ui_flush_timer: nil, pending_ui_render?: false, last_ui_render_ms: now}}
     else
       {:noreply, %{state | ui_flush_timer: nil}, render?: false}
     end

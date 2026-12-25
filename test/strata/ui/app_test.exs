@@ -2083,13 +2083,19 @@ defmodule Strata.UI.AppTest do
 
       # Stale request token is ignored without rendering or mutating state
       {:noreply, stale_app, stale_opts} =
-        App.handle_info({:connection_schema_loaded, make_ref(), m_id, loaded_manual_node}, connecting_app)
+        App.handle_info(
+          {:connection_schema_loaded, make_ref(), m_id, loaded_manual_node},
+          connecting_app
+        )
 
       assert stale_opts[:render?] == false
       assert stale_app.connection_statuses[manual_prof.id] == :connecting
 
       {:noreply, connected_app} =
-        App.handle_info({:connection_schema_loaded, m_req, m_id, loaded_manual_node}, connecting_app)
+        App.handle_info(
+          {:connection_schema_loaded, m_req, m_id, loaded_manual_node},
+          connecting_app
+        )
 
       assert {:ok, _worker} = Strata.ConnectionSupervisor.lookup_worker(manual_prof.id)
       assert connected_app.connection_statuses[manual_prof.id] == :connected

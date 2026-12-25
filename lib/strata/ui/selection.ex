@@ -470,7 +470,9 @@ defmodule Strata.UI.Selection do
         ""
       else
         {start_y, end_y} = logical_line_row_range(region_rows, y, bounds)
-        {logical_line, rel_col} = join_logical_line_with_col(screen.rows, region_rows, bounds, start_y, end_y, x, y)
+
+        {logical_line, rel_col} =
+          join_logical_line_with_col(screen.rows, region_rows, bounds, start_y, end_y, x, y)
 
         case click_count do
           3 ->

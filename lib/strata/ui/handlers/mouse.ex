@@ -384,7 +384,11 @@ defmodule Strata.UI.Handlers.Mouse do
           1
       end
 
-    base_state = %{state | selection: %SelectionState{}, last_text_click: {{x, y}, click_count, now}}
+    base_state = %{
+      state
+      | selection: %SelectionState{},
+        last_text_click: {{x, y}, click_count, now}
+    }
 
     if click_count in [2, 3] and allow_multi_click_copy?(base_state, x, y) do
       text = Selection.extract_multi_click(base_state, {x, y}, click_count)
@@ -396,7 +400,12 @@ defmodule Strata.UI.Handlers.Mouse do
         # Stamp after synchronous screen capture/clipboard copy so slow cold captures
         # do not eat into the triple-click window.
         finished_ts = System.monotonic_time(:millisecond)
-        %{base_state | status_message: status, last_text_click: {{x, y}, click_count, finished_ts}}
+
+        %{
+          base_state
+          | status_message: status,
+            last_text_click: {{x, y}, click_count, finished_ts}
+        }
       else
         handle_mouse_live(base_state, {:click, x, y})
       end

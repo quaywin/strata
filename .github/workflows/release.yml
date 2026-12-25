@@ -227,6 +227,7 @@ jobs:
           if [ "$CHANGED" = "true" ]; then
             mix deps.compile rustler_precompiled --force
           fi
+          mix deps.compile telemetry rustler_precompiled elixir_make cc_precompiler db_connection
           TARGET_ARCH=aarch64 TARGET_VENDOR=apple TARGET_OS=darwin mix deps.compile ex_ratatui --force
           TARGET_ARCH=aarch64 TARGET_OS=apple TARGET_ABI=darwin mix deps.compile exqlite --force
 

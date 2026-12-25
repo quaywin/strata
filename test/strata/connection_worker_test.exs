@@ -236,6 +236,51 @@ defmodule Strata.ConnectionWorkerTest do
     assert {:error, {:ssh_tunnel_failed, _}} = ConnectionWorker.test_connection(manual_ssh_prof)
   end
 
+  test "ConnectionSupervisor.get_or_start_worker/1 with SSH does not deadlock" do
+    ssh_prof = %ConnectionProfile{
+      id: "sup_ssh_no_deadlock_#{System.unique_integer([:positive])}",
+      name: "Supervised SSH No Deadlock",
+      driver: :postgres,
+      host: "127.0.0.1",
+      port: 5432,
+      database: "postgres",
+      username: "postgres",
+      ssh: %{
+        host: "127.0.0.1",
+        port: 59_994,
+        username: "ops",
+        password: "",
+        identity_file: ""
+      }
+    }
+
+    sqlite_prof = %ConnectionProfile{
+      id: "sup_after_ssh_fail_#{System.unique_integer([:positive])}",
+      name: "Post-SSH SQLite",
+      driver: :sqlite,
+      database: ":memory:"
+    }
+
+    on_exit(fn ->
+      Strata.ConnectionSupervisor.stop_worker(ssh_prof.id)
+      Strata.ConnectionSupervisor.stop_worker(sqlite_prof.id)
+    end)
+
+    task = Task.async(fn -> Strata.ConnectionSupervisor.get_or_start_worker(ssh_prof) end)
+
+    result = Task.yield(task, 5_000) || Task.shutdown(task, :brutal_kill)
+
+    if result == nil do
+      flunk("get_or_start_worker/1 deadlocked on SSH profile")
+    end
+
+    assert {:ok, {:error, {:ssh_tunnel_failed, _}}} = result
+
+    # Ensure ConnectionSupervisor itself remains responsive after failed SSH worker startup
+    assert {:ok, %{rows: [[1]]}} =
+             ConnectionWorker.execute_query_for_profile(sqlite_prof, "SELECT 1")
+  end
+
   test "SSHTunnel.stop/1 is crash-safe on already-dead pids and get_port/1 returns error" do
     dead_pid = spawn(fn -> :ok end)
     ref = Process.monitor(dead_pid)

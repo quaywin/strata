@@ -34,6 +34,7 @@ defmodule Strata.Application do
       Strata.QueryHistoryStore,
       Strata.DataStore,
       {Registry, keys: :unique, name: Strata.ConnectionRegistry},
+      {DynamicSupervisor, strategy: :one_for_one, name: Strata.TunnelSupervisor},
       Strata.ConnectionSupervisor
     ]
 

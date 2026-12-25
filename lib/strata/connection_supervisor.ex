@@ -72,8 +72,9 @@ defmodule Strata.ConnectionSupervisor do
 
   @doc """
   Returns an existing supervised shared `SSHTunnel` `{:ok, local_port, tunnel_pid}`
-  for `profile_id`, or starts one under `ConnectionSupervisor` so `:query`, `:control`,
-  and `Watch` share a single SSH handshake and tunnel process.
+  for `profile_id`, or starts one under `Strata.TunnelSupervisor` (separate from
+  `ConnectionSupervisor` so workers can safely open tunnels during `init/1` without
+  deadlocking) so `:query`, `:control`, and `Watch` share a single SSH handshake.
   """
   @spec get_or_start_tunnel(String.t(), Strata.SSHProfile.t(), String.t(), pos_integer()) ::
           {:ok, pos_integer(), pid()} | {:error, term()}
@@ -113,7 +114,7 @@ defmodule Strata.ConnectionSupervisor do
 
     res =
       try do
-        DynamicSupervisor.start_child(__MODULE__, spec)
+        DynamicSupervisor.start_child(Strata.TunnelSupervisor, spec)
       catch
         :exit, reason -> {:error, reason}
       end
@@ -156,14 +157,28 @@ defmodule Strata.ConnectionSupervisor do
   end
 
   defp stop_channel_worker(profile_id, channel) do
+    sup = if channel == :tunnel, do: Strata.TunnelSupervisor, else: __MODULE__
+
     case lookup_worker(profile_id, channel) do
       {:ok, pid} ->
-        _ = DynamicSupervisor.terminate_child(__MODULE__, pid)
+        _ = terminate_child(sup, channel, pid)
         :ok
 
       {:error, :not_found} ->
         {:error, :not_found}
     end
+  end
+
+  defp terminate_child(sup, :tunnel, pid) do
+    if Process.whereis(sup) do
+      DynamicSupervisor.terminate_child(sup, pid)
+    else
+      Strata.SSHTunnel.stop(pid)
+    end
+  end
+
+  defp terminate_child(sup, _channel, pid) do
+    DynamicSupervisor.terminate_child(sup, pid)
   end
 
   @doc """

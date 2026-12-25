@@ -812,6 +812,7 @@ defmodule Strata.ConnectionWorker do
 
     shared_tunnel? =
       is_pid(Process.whereis(ConnectionSupervisor)) and
+        is_pid(Process.whereis(Strata.TunnelSupervisor)) and
         is_pid(Process.whereis(Strata.ConnectionRegistry))
 
     with {:ok, host, port, tunnel_pid} <- setup_network(profile, driver, shared_tunnel?) do

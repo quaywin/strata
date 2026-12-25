@@ -202,5 +202,7 @@ defmodule Strata.Integration.LiveDBTest do
 
     assert {:ok, %{ssh?: true, server_version: "PostgreSQL" <> _}} =
              ConnectionWorker.probe_connection(prof)
+
+    assert {:ok, %{rows: [[1]]}} = ConnectionWorker.execute_query_for_profile(prof, "SELECT 1")
   end
 end
